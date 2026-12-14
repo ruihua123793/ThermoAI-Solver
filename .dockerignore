@@ -1,0 +1,11 @@
+﻿.venv
+build
+build-*
+.git
+__pycache__
+*.egg-info
+dist
+data
+models
+*.npz
+*.csv

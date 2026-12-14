@@ -1,0 +1,16 @@
+﻿.venv/
+build*/
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.egg-info/
+dist/
+*.whl
+data/
+models/
+prediction*.npz
+*.csv
+.ruff_cache/
+.pytest_cache/
+.cache/

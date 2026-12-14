@@ -1,0 +1,51 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.13,<4"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "thermoai-solver"
+version = "0.4.3"
+description = "Steady thermal solvers and Fourier neural operator inference"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.24,<3"]
+
+[project.scripts]
+thermoai-data = "thermoai.cli:generate_data_main"
+thermoai-train = "thermoai.cli:train_main"
+thermoai-predict = "thermoai.cli:predict_main"
+
+[project.optional-dependencies]
+build = ["scikit-build-core>=0.10", "pybind11>=2.13,<4"]
+ml = ["torch>=2.6,<3"]
+gpu = ["cupy-cuda12x[ctk]>=13"]
+dev = ["ruff>=0.9,<1"]
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.version = ">=3.20"
+ninja.version = ">=1.10"
+wheel.packages = ["python/thermoai"]
+build.targets = ["_thermoai"]
+install.components = ["python"]
+sdist.include = ["CMakeLists.txt", "cmake/**", "include/**", "src/**", "app/**", "bindings/**", "cuda/**", "python/thermoai/**", "scripts/**", "README.md", "requirements*.txt", "Dockerfile"]
+sdist.exclude = [".venv/**", "build*/**", "dist/**", "data/**", "models/**", "**/__pycache__/**"]
+
+[tool.scikit-build.cmake.define]
+THERMOAI_BUILD_PYTHON = "ON"
+THERMOAI_BUILD_CLI = "OFF"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["python"]
+extend-exclude = ["build*", "dist", ".venv"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+

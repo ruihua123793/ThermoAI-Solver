@@ -1,0 +1,381 @@
+name: Build and validate
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: python -m pip install "ruff>=0.9,<1" "clang-format>=22.1,<23"
+      - run: ruff check python scripts
+      - run: ruff format --check python scripts
+      - name: Check C++ and CUDA formatting
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+
+          roots = ("include", "src", "app", "bindings", "cuda", "python/thermoai/kernels")
+          files = sorted(str(path) for root in roots for path in Path(root).rglob("*")
+                         if path.suffix in {".cpp", ".hpp", ".cu", ".cuh"})
+          subprocess.run(["clang-format", "--dry-run", "--Werror", *files], check=True)
+          PY
+
+  python-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip wheel . --no-deps --wheel-dir "$RUNNER_TEMP/wheels"
+      - run: python -m pip install "$RUNNER_TEMP"/wheels/*.whl
+      - name: Check installed public API without optional dependencies
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          import sys
+          from unittest.mock import patch
+          import numpy as np
+          from thermoai import HeatProblem, SolverSession, capabilities, solve
+          from thermoai import _thermoai
+
+          x, y = np.meshgrid(np.linspace(0, 1, 17), np.linspace(0, 1, 13))
+          expected = x + 2 * y
+          problem = HeatProblem(nx=17, ny=13, boundary=expected)
+          result = solve(problem, method="cg", backend="cpu", atol=1e-8)
+          assert result.converged and result.termination_reason == "converged"
+          assert np.max(np.abs(result.temperature - expected)) < 1e-8
+          with SolverSession(problem) as session:
+              first = session.solve(atol=1e-8)
+              second = session.solve(atol=1e-8)
+              assert first.converged and second.iterations == 0
+              np.testing.assert_allclose(first.temperature, second.temperature)
+          assert capabilities()["cpu"]["available"] is True
+          assert "torch" not in sys.modules and "cupy" not in sys.modules
+
+          for field in ("source", "boundary"):
+              try:
+                  solve(HeatProblem(nx=3, ny=3, **{field: np.full((3, 3), 1 + 7j)}))
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError(f"Complex {field} accepted")
+          try:
+              _thermoai.solve(3, 3, 1, 1, 1, np.full((3, 3), 1 + 7j), np.zeros((3, 3)))
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("Native binding discarded imaginary data")
+
+          for source in (1e-200, 1e200):
+              tiny = HeatProblem(nx=3, ny=3, source=source)
+              scaled = solve(tiny, method="cg", atol=abs(source) * 1e-10)
+              assert scaled.converged
+              np.testing.assert_allclose(scaled.temperature[1, 1], source / 16,
+                                         rtol=1e-10, atol=0)
+          for settings in ({"allow_nonconvergence": "false"}, {"atol": True},
+                           {"atol": np.array([1e-8])}):
+              try:
+                  solve(HeatProblem(nx=3, ny=3), **settings)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError(f"Invalid settings accepted: {settings}")
+          for length in (1e-10, 2e-154):
+              thin = HeatProblem(nx=3, ny=3, lx=length, boundary=1.,
+                                 boundary_types=("neumann", "neumann", "dirichlet", "dirichlet"))
+              np.testing.assert_allclose(solve(thin, atol=1e-8).temperature, 1.)
+          cancellation = HeatProblem(
+              nx=3, ny=3, lx=1e-10, source=1.,
+              boundary_types=("neumann", "neumann", "dirichlet", "dirichlet"),
+              normal_gradients=(1e10, -1e10, 0., 0.))
+          np.testing.assert_allclose(solve(cancellation, atol=1e-8).temperature[1, 1], .125)
+          for conductivity, source, expected_center in (
+              (6.25e-302, 1e-200, 1e100), (6.25e298, 1e200, 1e-100),
+          ):
+              extreme = HeatProblem(nx=3, ny=3, k=conductivity, source=source)
+              result = solve(extreme, atol=abs(source) * 1e-10)
+              np.testing.assert_allclose(result.temperature[1, 1], expected_center, rtol=1e-10, atol=0)
+          corner = HeatProblem(nx=3, ny=3, k=1e-308, boundary=1e308,
+                               boundary_types=("neumann", "dirichlet", "neumann", "dirichlet"))
+          np.testing.assert_allclose(solve(corner, atol=1e-10).temperature, 1e308)
+
+          mutable = HeatProblem(nx=3, ny=3, k=np.array(1.))
+          with SolverSession(mutable) as session:
+              session.solve()
+              mutable.k[...] = 2.
+              try:
+                  session.solve()
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("Session accepted changed mutable conductivity")
+
+          from thermoai.contracts import InputSpec
+          from thermoai.dataset import encode_problem
+          spec = InputSpec(domain=(0., 1e-10, 0., 1e-10))
+          fields = encode_problem(HeatProblem(nx=5, ny=5, lx=1e-10, ly=1e-10), input_spec=spec)
+          fields[4:] = 0.
+          try:
+              spec.validate(fields[None])
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("Tiny domain accepted zero coordinate channels")
+
+          from thermoai.gpu import CudaWorkspace
+          with patch("thermoai.gpu._cupy", side_effect=AssertionError("Invalid layout initialized CUDA")):
+              for integer in (int, np.int64, np.uint64):
+                  for arguments in (
+                      {"shape": (integer(2**32), integer(2**32))},
+                      {"shape": (3, 3), "block": (integer(2**32), integer(2**32))},
+                  ):
+                      try:
+                          CudaWorkspace(**arguments)
+                      except ValueError:
+                          pass
+                      else:
+                          raise AssertionError("Oversized CUDA configuration accepted")
+          PY
+          thermoai-data --help
+          thermoai-predict --help
+
+  cpp-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and install the C++ package
+        run: |
+          cmake -S . -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release \
+            -DTHERMOAI_BUILD_PYTHON=OFF -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/prefix"
+          cmake --build "$RUNNER_TEMP/build" --parallel 2
+          cmake --install "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/prefix/bin/thermoai_cli" --nx 17 --ny 13 --solver cg --atol 1e-8
+      - name: Consume the installed package after relocation
+        run: |
+          mv "$RUNNER_TEMP/prefix" "$RUNNER_TEMP/relocated"
+          mkdir "$RUNNER_TEMP/consumer"
+          cat > "$RUNNER_TEMP/consumer/CMakeLists.txt" <<'CMAKE'
+          cmake_minimum_required(VERSION 3.20)
+          project(ThermoAIConsumer LANGUAGES CXX)
+          find_package(ThermoAI 0.4 CONFIG REQUIRED COMPONENTS core)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE ThermoAI::core)
+          CMAKE
+          cat > "$RUNNER_TEMP/consumer/main.cpp" <<'CPP'
+          #include <thermoai/solver.hpp>
+          #include <algorithm>
+          #include <cmath>
+
+          int main() {
+              thermoai::HeatProblem problem(thermoai::Grid2D(9, 9));
+              std::fill(problem.boundary.begin(), problem.boundary.end(), 1.0);
+              thermoai::SolverConfig config;
+              config.solver = "cg";
+              const auto result = thermoai::solve(problem, config);
+              if (!result.converged) return 1;
+              for (const auto value : result.temperature)
+                  if (std::abs(value - 1.0) > 1e-8) return 2;
+              return 0;
+          }
+          CPP
+          cmake -S "$RUNNER_TEMP/consumer" -B "$RUNNER_TEMP/consumer-build" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/relocated"
+          cmake --build "$RUNNER_TEMP/consumer-build" --parallel 2
+          "$RUNNER_TEMP/consumer-build/consumer"
+      - name: Keep core independent of an installed CUDA component
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          prefix = temporary / "relocated"
+          config = next(prefix.rglob("ThermoAIConfig.cmake"))
+          text = config.read_text(encoding="utf-8")
+          assert "set(ThermoAI_WITH_CUDA OFF)" in text
+          config.write_text(text.replace("set(ThermoAI_WITH_CUDA OFF)",
+                                         "set(ThermoAI_WITH_CUDA ON)"), encoding="utf-8")
+          (config.parent / "ThermoAICudaTargets.cmake").write_text(
+              'message(FATAL_ERROR "A core-only consumer loaded CUDA targets")\n',
+              encoding="utf-8")
+          for name, components in (("default", ""), ("core", "COMPONENTS core"),
+                                   ("optional", "COMPONENTS core OPTIONAL_COMPONENTS cuda")):
+              source = temporary / f"isolated-{name}"
+              source.mkdir()
+              (source / "CMakeLists.txt").write_text(
+                  "cmake_minimum_required(VERSION 3.20)\n"
+                  "project(CoreConsumer LANGUAGES CXX)\n"
+                  f"find_package(ThermoAI CONFIG REQUIRED {components})\n"
+                  "if(NOT TARGET ThermoAI::core OR TARGET ThermoAI::cuda)\n"
+                  '  message(FATAL_ERROR "Incorrect component targets")\nendif()\n',
+                  encoding="utf-8")
+              subprocess.run(["cmake", "-S", str(source), "-B", str(source / "build"),
+                              f"-DCMAKE_PREFIX_PATH={prefix}",
+                              "-DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=TRUE"], check=True)
+          PY
+
+  ml-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONPATH: python
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: python -m pip install "numpy>=1.24,<3"
+      - run: python -m pip install "torch==2.6.0" --index-url https://download.pytorch.org/whl/cpu
+      - name: Check spectral alignment and immutable model sessions without training
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import tempfile
+          from unittest.mock import patch
+          import weakref
+
+          import numpy as np
+          import torch
+          from thermoai import HeatProblem
+          from thermoai.contracts import InputSpec, ModelSpec
+          from thermoai.dataset import encode_problem
+          from thermoai.ml import PredictorSession, training
+          from thermoai.ml.checkpoint import load_predictor, read_checkpoint, save_checkpoint
+          from thermoai.ml.ensemble import _ensemble_moments
+          from thermoai.ml.models import FNO2d, SpectralConv2d
+          from thermoai.ml.runtime import ChannelNormalizer
+
+          torch.set_num_threads(1)
+          for magnitude in (1e20, 3e38):
+              values = [torch.tensor([magnitude]), torch.tensor([-magnitude])]
+              mean, std = _ensemble_moments(values)
+              assert mean.dtype == std.dtype == torch.float32
+              torch.testing.assert_close(mean, torch.zeros_like(mean), rtol=0, atol=0)
+              torch.testing.assert_close(std, values[0])
+          spectral = SpectralConv2d(1, 1, modes=4)
+          with torch.no_grad():
+              spectral.weight_positive.zero_()
+              spectral.weight_negative.zero_()
+              spectral.weight_negative[0, 0, :, 0] = torch.tensor([1, 2, 3, 4])
+          for height in (3, 4, 5, 8, 12):
+              wave = np.cos(2 * np.pi * np.arange(height) / height).astype(np.float32)
+              tensor = torch.from_numpy(np.broadcast_to(wave[:, None], (height, 7)).copy())[None, None]
+              with torch.inference_mode():
+                  torch.testing.assert_close(spectral(tensor), 2 * tensor, atol=2e-6, rtol=2e-6)
+          legacy = SpectralConv2d(1, 1, modes=4, architecture_version=1)
+          legacy.load_state_dict(spectral.state_dict())
+          with torch.inference_mode():
+              torch.testing.assert_close(legacy(tensor), spectral(tensor))
+          try:
+              legacy(torch.zeros(1, 1, 3, 7))
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("Ambiguous legacy frequency cropping accepted")
+          assert ModelSpec().architecture_version == 2
+
+          spec = InputSpec()
+          inputs = np.stack([encode_problem(HeatProblem(nx=7, ny=3))] * 2)
+          normalizer = ChannelNormalizer(torch.zeros(1, 6, 1, 1), torch.ones(1, 6, 1, 1),
+                                         torch.zeros(1, 1, 1, 1), torch.ones(1, 1, 1, 1))
+          model = FNO2d(in_channels=6, width=4, modes=4, depth=1, padding=0)
+          with tempfile.TemporaryDirectory(prefix="thermoai-ml-") as directory:
+              root = Path(directory)
+              checkpoint = root / "untrained.pt"
+              def save():
+                  save_checkpoint(checkpoint, model, normalizer, spec, model.model_spec,
+                                  dataset_sha256="0" * 64, dataset_metadata={}, seed=0,
+                                  best_epoch=0, best_loss=0.)
+              save()
+              original_file = checkpoint.read_bytes()
+              previous_dtype = torch.get_default_dtype()
+              try:
+                  torch.set_default_dtype(torch.float64)
+                  load_predictor(checkpoint)
+              finally:
+                  torch.set_default_dtype(previous_dtype)
+              model.double()
+              try:
+                  save()
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("Un-loadable parameter dtype was published")
+              assert checkpoint.read_bytes() == original_file
+              model.float()
+              contract = read_checkpoint(checkpoint)[0]["contract_sha256"]
+              file_hash = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+              with PredictorSession(checkpoint, device="cpu", batch_size=1,
+                                    memory_policy="sequential") as session:
+                  session.predict_to_file(inputs, root / "prediction.npz")
+                  with np.load(root / "prediction.npz", allow_pickle=False) as data:
+                      metadata = json.loads(str(data["metadata_json"].item()))
+                      assert metadata["prediction_schema_version"] == 2
+                      assert metadata["checkpoint_files_sha256"] == [file_hash]
+                  predictions = session.iter_predict(inputs)
+                  next(predictions)
+                  with torch.no_grad():
+                      model.project[-1].bias.add_(1)
+                  save()
+                  assert read_checkpoint(checkpoint)[0]["contract_sha256"] == contract
+                  try:
+                      next(predictions)
+                  except ValueError as error:
+                      assert "file changed" in str(error)
+                  else:
+                      raise AssertionError("Replaced model weights accepted mid-prediction")
+                  finally:
+                      predictions.close()
+
+          # Exercise the real orchestration with ordinary weakref objects only.
+          # The optimizer guard makes accidental model training fail immediately.
+          references = []
+          class FakePredictor:
+              pass
+          def fake_member(*args, **kwargs):
+              assert not any(reference() is not None for reference in references)
+              predictor = FakePredictor()
+              references.append(weakref.ref(predictor))
+              return predictor, {"member": len(references)}
+          arrays = {"x_train": inputs, "y_train": np.zeros((2, 1, 3, 7), dtype=np.float32)}
+          with patch.object(training, "train_member", side_effect=fake_member), \
+               patch.object(training, "load_dataset_snapshot",
+                            return_value=(arrays, {"input_spec": spec.to_dict()}, "0" * 64)), \
+               patch.object(training, "dataset_fingerprint", return_value="0" * 64), \
+               patch.object(torch.optim, "Adam", side_effect=AssertionError("Training is forbidden")):
+              training.train_ensemble("unused", "unused", members=3, threads=1)
+          assert len(references) == 3 and not any(reference() is not None for reference in references)
+          PY
