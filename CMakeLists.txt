@@ -68,7 +68,8 @@ install(TARGETS thermoai_core EXPORT ThermoAICoreTargets
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT development
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT runtime)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
-        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" COMPONENT development)
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" COMPONENT development
+        PATTERN "cuda" EXCLUDE)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python/thermoai/kernels/"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/thermoai/kernels"
         COMPONENT development FILES_MATCHING PATTERN "*.cuh")

@@ -3,15 +3,36 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
 
 
 def generate_data_main() -> None:
-    from .dataset import main
+    from .data import generate_dataset
 
-    main()
+    parser = argparse.ArgumentParser(description="Generate versioned thermal datasets")
+    parser.add_argument("--output", type=Path, default=Path("data/thermal.npz"))
+    parser.add_argument("--format", choices=("npz", "directory"), dest="storage")
+    parser.add_argument("--n", type=int, default=33)
+    parser.add_argument("--train", type=int, default=512)
+    parser.add_argument("--val", type=int, default=128)
+    parser.add_argument("--seed", type=int, default=1729)
+    args = parser.parse_args()
+    print(
+        json.dumps(
+            generate_dataset(
+                args.output,
+                n=args.n,
+                train=args.train,
+                val=args.val,
+                seed=args.seed,
+                storage=args.storage,
+            ),
+            indent=2,
+        )
+    )
 
 
 def train_main() -> None:

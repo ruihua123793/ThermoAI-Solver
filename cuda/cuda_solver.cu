@@ -1,4 +1,5 @@
-#include "cuda_solver.hpp"
+#include "thermoai/cuda/cuda_solver.hpp"
+
 #include "jacobi_kernels.cuh"
 #include "jacobi_shared.cuh"
 #include <algorithm>
@@ -44,15 +45,12 @@ SolverResult solve_cuda(const HeatProblem &problem, const SolverConfig &config, 
     config.validate();
     if (config.solver != "jacobi")
         throw std::invalid_argument("Native CUDA supports Jacobi only");
-    const double ax = 1.0 / problem.grid.dx() / problem.grid.dx();
-    const double ay = 1.0 / problem.grid.dy() / problem.grid.dy();
-    const double inverse_k = 1.0 / problem.k;
-    const double diagonal = 2 * (ax + ay);
-    const double inverse_diagonal = 1.0 / diagonal;
+    const double cx = problem.k / problem.grid.dx() / problem.grid.dx();
+    const double cy = problem.k / problem.grid.dy() / problem.grid.dy();
+    const double diagonal = 2 * (cx + cy);
     // A zero coefficient can hide a nonzero physical residual and must never
     // be accepted as a converged discretization.
-    for (double value : {ax, ay, inverse_k, diagonal, inverse_diagonal, problem.k * ax,
-                         problem.k * ay, problem.k * diagonal})
+    for (double value : {cx, cy, diagonal})
         if (!std::isfinite(value) || value <= 0)
             throw std::invalid_argument("CUDA update coefficients cannot be represented safely");
     for (auto type : problem.boundary_types)
@@ -82,8 +80,9 @@ SolverResult solve_cuda(const HeatProblem &problem, const SolverConfig &config, 
     const int nx = static_cast<int>(problem.grid.nx), ny = static_cast<int>(problem.grid.ny);
     const std::size_t count = problem.grid.size(), bytes = count * sizeof(double);
     SolverResult result;
-    result.temperature.assign(count, 0.0);
-    if (!initial_temperature.empty()) {
+    if (initial_temperature.empty()) {
+        result.temperature.assign(count, 0.0);
+    } else {
         if (initial_temperature.size() != count)
             throw std::invalid_argument("Initial temperature has the wrong size");
         for (double value : initial_temperature)
@@ -91,39 +90,44 @@ SolverResult solve_cuda(const HeatProblem &problem, const SolverConfig &config, 
                 throw std::invalid_argument("Initial temperature contains a nonfinite value");
         result.temperature = initial_temperature;
     }
-    for (int j = 0; j < ny; ++j)
-        for (int i = 0; i < nx; ++i)
-            if (i == 0 || i == nx - 1 || j == 0 || j == ny - 1)
-                result.temperature[j * nx + i] = problem.boundary[j * nx + i];
-    DeviceField first(count), second(count), q(count), residual(count);
+    auto set_boundary = [&](int p) { result.temperature[p] = problem.boundary[p]; };
+    for (int i = 0; i < nx; ++i) {
+        set_boundary(i);
+        set_boundary((ny - 1) * nx + i);
+    }
+    for (int j = 1; j < ny - 1; ++j) {
+        set_boundary(j * nx);
+        set_boundary(j * nx + nx - 1);
+    }
+    DeviceField first(count), second(count), q(count);
     check(cudaMemcpy(first.get(), result.temperature.data(), bytes, cudaMemcpyHostToDevice));
-    check(cudaMemcpy(second.get(), result.temperature.data(), bytes, cudaMemcpyHostToDevice));
+    check(cudaMemcpy(second.get(), first.get(), bytes, cudaMemcpyDeviceToDevice));
     check(cudaMemcpy(q.get(), problem.source.data(), bytes, cudaMemcpyHostToDevice));
     double *old_t = first.get();
     double *new_t = second.get();
-    std::vector<double> host_residual(count);
+    // The first half stores scaled sums of squares, the second half maxima.
+    // A single transfer per check copies at most 16 KiB, regardless of grid size.
+    const auto blocks = std::min<std::size_t>((count + 255) / 256, 1024);
+    DeviceField partial(2 * blocks);
+    std::vector<double> host(2 * blocks);
     auto norms = [&]() {
-        residual_field<<<(count + 255) / 256, 256>>>(old_t, q.get(), residual.get(), nx, ny, ax, ay,
-                                                     problem.k);
+        residual_reduce<<<blocks, 256>>>(old_t, q.get(), partial.get(), partial.get() + blocks, nx,
+                                         ny, cx, cy);
         check(cudaGetLastError());
-        // The native library evaluates residual norms on the host; the Python
-        // NVRTC interface uses the shared device reduction kernel.
-        check(cudaMemcpy(host_residual.data(), residual.get(), bytes, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(host.data(), partial.get(), host.size() * sizeof(double),
+                         cudaMemcpyDeviceToHost));
         double maximum = 0.0;
-        for (int j = 1; j < ny - 1; ++j)
-            for (int i = 1; i < nx - 1; ++i) {
-                const double r = host_residual[j * nx + i];
-                if (!std::isfinite(r))
-                    throw std::runtime_error("Non-finite CUDA residual");
-                maximum = std::max(maximum, std::abs(r));
-            }
+        for (std::size_t b = 0; b < blocks; ++b) {
+            if (!std::isfinite(host[b]) || !std::isfinite(host[blocks + b]))
+                throw std::runtime_error("Non-finite CUDA residual");
+            maximum = std::max(maximum, host[blocks + b]);
+        }
         double scaled_sum = 0;
         if (maximum > 0)
-            for (int j = 1; j < ny - 1; ++j)
-                for (int i = 1; i < nx - 1; ++i) {
-                    const double relative = host_residual[j * nx + i] / maximum;
-                    scaled_sum += relative * relative;
-                }
+            for (std::size_t b = 0; b < blocks; ++b) {
+                const double relative = host[blocks + b] / maximum;
+                scaled_sum += host[b] * relative * relative;
+            }
         result.residual_linf = maximum;
         result.residual_rms = maximum * std::sqrt(scaled_sum / ((nx - 2.0) * (ny - 2.0)));
         if (!std::isfinite(result.residual_rms))
@@ -138,11 +142,10 @@ SolverResult solve_cuda(const HeatProblem &problem, const SolverConfig &config, 
         for (std::size_t step = 0; step < config.max_iterations; ++step) {
             const auto iteration = step + 1;
             if (shared)
-                jacobi_shared<<<grid, block, shared_bytes>>>(old_t, new_t, q.get(), nx, ny, ax, ay,
-                                                             inverse_k, inverse_diagonal);
+                jacobi_shared<<<grid, block, shared_bytes>>>(old_t, new_t, q.get(), nx, ny, cx, cy,
+                                                             diagonal);
             else
-                jacobi_naive<<<grid, block>>>(old_t, new_t, q.get(), nx, ny, ax, ay, inverse_k,
-                                              inverse_diagonal);
+                jacobi_naive<<<grid, block>>>(old_t, new_t, q.get(), nx, ny, cx, cy, diagonal);
             check(cudaGetLastError());
             std::swap(old_t, new_t);
             result.iterations = iteration;
@@ -152,7 +155,7 @@ SolverResult solve_cuda(const HeatProblem &problem, const SolverConfig &config, 
                     break;
             }
         }
-    norms();
+    // Initial convergence and every loop exit already have up-to-date norms.
     result.converged = result.residual_linf <= result.stopping_threshold;
     result.termination_reason = result.converged ? "converged" : "max_iterations";
     check(cudaMemcpy(result.temperature.data(), old_t, bytes, cudaMemcpyDeviceToHost));

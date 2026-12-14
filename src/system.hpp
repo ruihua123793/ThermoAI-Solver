@@ -5,24 +5,21 @@
 #include <stdexcept>
 
 namespace thermoai::detail {
-// Thermal adapter: the geometry/diagonal are immutable during a session,
-// while the boundary/source-dependent right-hand side can be refreshed.
-struct System final : LinearOperator {
-    const HeatProblem &p;
-    std::size_t nx, ny;
+// Persist the stencil and RHS storage, never references to a caller's fields.
+struct ThermalWorkspace {
+    Grid2D grid;
+    double k;
+    std::array<BoundaryType, 4> boundary_types;
     double cx, cy;
     std::vector<double> diagonal_values, rhs;
-    static const HeatProblem &checked(const HeatProblem &problem) {
-        problem.validate();
-        return problem;
-    }
-    explicit System(const HeatProblem &problem)
-        : p(checked(problem)), nx(p.grid.nx - 2), ny(p.grid.ny - 2),
-          cx(p.k / p.grid.dx() / p.grid.dx()), cy(p.k / p.grid.dy() / p.grid.dy()),
-          diagonal_values(nx * ny), rhs(nx * ny) {
-        if (!std::isfinite(cx) || !std::isfinite(cy) || cx <= 0 || cy <= 0)
-            throw std::invalid_argument(
-                "Thermal stencil coefficients cannot be represented safely");
+    explicit ThermalWorkspace(const HeatProblem &p)
+        : grid(p.grid), k(p.k), boundary_types(p.boundary_types) {
+        p.validate();
+        cx = k / grid.dx() / grid.dx();
+        cy = k / grid.dy() / grid.dy();
+        const auto nx = grid.nx - 2, ny = grid.ny - 2;
+        diagonal_values.resize(nx * ny);
+        rhs.resize(nx * ny);
         for (std::size_t j = 0; j < ny; ++j)
             for (std::size_t i = 0; i < nx; ++i) {
                 const auto n = j * nx + i;
@@ -37,6 +34,54 @@ struct System final : LinearOperator {
                 if (!std::isfinite(diagonal_values[n]) || diagonal_values[n] <= 0)
                     throw std::invalid_argument("Eliminated operator diagonal is invalid");
             }
+    }
+    void require_compatible(const HeatProblem &next) const {
+        next.validate();
+        const auto &b = next.grid;
+        if (grid.nx != b.nx || grid.ny != b.ny || grid.lx != b.lx || grid.ly != b.ly ||
+            k != next.k || boundary_types != next.boundary_types)
+            throw std::invalid_argument(
+                "SolverSession requires unchanged geometry, conductivity and boundary types");
+    }
+};
+
+struct FaceSum {
+    double sum = 0, correction = 0;
+    void add(double value) {
+        const double next = sum + value;
+        correction += std::abs(sum) >= std::abs(value) ? (sum - next) + value
+                                                       : (value - next) + sum;
+        sum = next;
+    }
+    void add_difference(double c, double neighbor, double center) {
+        const double delta = neighbor - center;
+        if (!std::isfinite(delta)) {
+            // Opposite extreme temperatures can still have a finite weighted flux.
+            add(c * neighbor);
+            add(-c * center);
+            return;
+        }
+        // Preserve the low part of the subtraction when large opposing
+        // neighbors would otherwise hide a much smaller center temperature.
+        const double error = std::abs(neighbor) >= std::abs(center)
+                                 ? (neighbor - delta) - center
+                                 : (-center - delta) + neighbor;
+        add(c * delta);
+        correction += c * error;
+    }
+    double value() const { return sum + correction; }
+};
+
+// A solve-scoped view. The caller keeps the validated fields alive and fixed.
+struct System final : LinearOperator {
+    const HeatProblem &p;
+    std::size_t nx, ny;
+    double cx, cy;
+    const std::vector<double> &diagonal_values;
+    std::vector<double> &rhs;
+    System(const HeatProblem &problem, ThermalWorkspace &storage)
+        : p(problem), nx(p.grid.nx - 2), ny(p.grid.ny - 2), cx(storage.cx), cy(storage.cy),
+          diagonal_values(storage.diagonal_values), rhs(storage.rhs) {
         refresh_rhs();
     }
     std::size_t size() const override { return nx * ny; }
@@ -45,23 +90,12 @@ struct System final : LinearOperator {
         for (std::size_t j = 0; j < ny; ++j)
             for (std::size_t i = 0; i < nx; ++i) {
                 const auto n = j * nx + i;
-                double sum = p.source[p.grid.index(i + 1, j + 1)], correction = 0;
-                auto add = [&](double value) {
-                    if (!std::isfinite(value))
-                        throw std::invalid_argument("Eliminated boundary contribution overflows");
-                    const double next = sum + value;
-                    if (!std::isfinite(next))
-                        throw std::invalid_argument("Eliminated right-hand side overflows");
-                    // Neumaier summation preserves the source when large,
-                    // opposing boundary contributions cancel each other.
-                    correction += std::abs(sum) >= std::abs(value) ? (sum - next) + value
-                                                                   : (value - next) + sum;
-                    sum = next;
-                };
+                FaceSum sum;
+                sum.add(p.source[p.grid.index(i + 1, j + 1)]);
                 auto boundary_term = [&](std::size_t side, std::size_t index, double c, double h) {
-                    add(p.boundary_types[side] == BoundaryType::Dirichlet
-                            ? c * p.boundary[index]
-                            : c * h * p.normal_gradients[side]);
+                    sum.add(p.boundary_types[side] == BoundaryType::Dirichlet
+                                ? c * p.boundary[index]
+                                : c * h * p.normal_gradients[side]);
                 };
                 if (i == 0)
                     boundary_term(0, p.grid.index(0, j + 1), cx, p.grid.dx());
@@ -71,33 +105,51 @@ struct System final : LinearOperator {
                     boundary_term(2, p.grid.index(i + 1, 0), cy, p.grid.dy());
                 if (j + 1 == ny)
                     boundary_term(3, p.grid.index(i + 1, p.grid.ny - 1), cy, p.grid.dy());
-                rhs[n] = sum + correction;
+                rhs[n] = sum.value();
                 if (!std::isfinite(rhs[n]))
                     throw std::invalid_argument("Eliminated right-hand side overflows");
             }
     }
-    double neighbors(const std::vector<double> &x, std::size_t i, std::size_t j) const {
-        const auto n = j * nx + i;
-        double value = 0;
-        if (i > 0)
-            value += cx * x[n - 1];
-        if (i + 1 < nx)
-            value += cx * x[n + 1];
-        if (j > 0)
-            value += cy * x[n - nx];
-        if (j + 1 < ny)
-            value += cy * x[n + nx];
-        return value;
-    }
-    void apply(const std::vector<double> &x, std::vector<double> &ax) const override {
+    // Accumulate individual fluxes. Folding both axes into a single diagonal
+    // can drop an entire direction even for a constant temperature field.
+    template <bool physical>
+    void evaluate(const std::vector<double> &x, std::vector<double> &out) const {
         if (x.size() != size())
             throw std::invalid_argument("Thermal operator input has the wrong size");
-        ax.resize(size());
+        out.resize(size());
         for (std::size_t j = 0; j < ny; ++j)
             for (std::size_t i = 0; i < nx; ++i) {
                 const auto n = j * nx + i;
-                ax[n] = diagonal_values[n] * x[n] - neighbors(x, i, j);
+                const auto node = p.grid.index(i + 1, j + 1);
+                FaceSum sum;
+                if constexpr (physical)
+                    sum.add(p.source[node]);
+                auto face = [&](std::size_t side, std::size_t other, std::size_t boundary,
+                                double c, double h) {
+                    if (other != n)
+                        sum.add_difference(c, x[other], x[n]);
+                    else if (p.boundary_types[side] == BoundaryType::Dirichlet)
+                        sum.add_difference(c, physical ? p.boundary[boundary] : 0.0, x[n]);
+                    else if constexpr (physical)
+                        sum.add(c * h * p.normal_gradients[side]);
+                };
+                face(0, i > 0 ? n - 1 : n, node - 1, cx, p.grid.dx());
+                face(1, i + 1 < nx ? n + 1 : n, node + 1, cx, p.grid.dx());
+                face(2, j > 0 ? n - nx : n, node - p.grid.nx, cy, p.grid.dy());
+                face(3, j + 1 < ny ? n + nx : n, node + p.grid.nx, cy, p.grid.dy());
+                out[n] = physical ? sum.value() : -sum.value();
             }
+    }
+    void apply(const std::vector<double> &x, std::vector<double> &out) const override {
+        evaluate<false>(x, out);
+    }
+    void residual(const std::vector<double> &b, const std::vector<double> &x,
+                  std::vector<double> &out) const override {
+        // Only the assembled thermal RHS has the unrounded source/boundary data.
+        if (&b == &rhs)
+            evaluate<true>(x, out);
+        else
+            LinearOperator::residual(b, x, out);
     }
     std::vector<double> unpack(const std::vector<double> &x) const {
         auto field = p.boundary;

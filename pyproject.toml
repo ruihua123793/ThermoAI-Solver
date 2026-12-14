@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "thermoai-solver"
-version = "0.4.3"
+version = "0.5.0"
 description = "Steady thermal solvers and Fourier neural operator inference"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -29,7 +29,7 @@ wheel.packages = ["python/thermoai"]
 build.targets = ["_thermoai"]
 install.components = ["python"]
 sdist.include = ["CMakeLists.txt", "cmake/**", "include/**", "src/**", "app/**", "bindings/**", "cuda/**", "python/thermoai/**", "scripts/**", "README.md", "requirements*.txt", "Dockerfile"]
-sdist.exclude = [".venv/**", "build*/**", "dist/**", "data/**", "models/**", "**/__pycache__/**"]
+sdist.exclude = [".venv/**", "build*/**", "dist/**", "/data/**", "models/**", "**/__pycache__/**"]
 
 [tool.scikit-build.cmake.define]
 THERMOAI_BUILD_PYTHON = "ON"

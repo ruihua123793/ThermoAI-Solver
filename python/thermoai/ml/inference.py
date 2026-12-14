@@ -192,64 +192,79 @@ class PredictorSession:
     def input_spec(self) -> InputSpec:
         return self._input_spec
 
-    def iter_predict(self, x):
-        """Yield (temperature, std) arrays one batch at a time."""
-        _shape(x)
+    @contextmanager
+    def _exclusive(self):
         if not self._lock.acquire(blocking=False):
             raise RuntimeError(
                 "PredictorSession is already in use; exhaust or close its active iterator"
             )
         try:
-            if self._closed:
-                raise RuntimeError("PredictorSession is closed")
-            for start in range(0, len(x), self.batch_size):
-                if self._closed:
-                    raise RuntimeError("PredictorSession is closed")
-                batch = self.input_spec.validate(
-                    x[start : start + self.batch_size], allow_extrapolation=self.allow_extrapolation
-                )
-                if not batch.flags.writeable:
-                    batch = batch.copy()
-                with torch.inference_mode():
-                    tensor = torch.as_tensor(batch, device=self.device)
-
-                    def predictions():
-                        for index, path in enumerate(self.checkpoints):
-                            member = (
-                                self._members[index]
-                                if self.memory_policy == "resident"
-                                else load_predictor(
-                                    path, self.device, expected_file_sha256=self._file_hashes[index]
-                                )
-                            )
-                            if member.artifact_contract_sha256 != self._contract_hashes[index]:
-                                raise ValueError(
-                                    "Checkpoint contract changed after session construction; create a new session"
-                                )
-                            value = _validate_prediction(member(tensor), batch.shape)
-                            if self.memory_policy == "sequential":
-                                del member
-                            yield value
-
-                    with closing(predictions()) as values:
-                        mean, spread = _ensemble_moments(values)
-                    result = mean.cpu().numpy()
-                    std = spread.cpu().numpy()
-                if not np.isfinite(result).all() or not np.isfinite(std).all():
-                    raise ArithmeticError("Ensemble prediction contains nonfinite values")
-                yield result, std
+            yield
         finally:
             self._lock.release()
 
+    @contextmanager
+    def _prediction(self, x):
+        """Keep the entire public operation exclusive, including output publication."""
+        with self._exclusive():
+            if self._closed:
+                raise RuntimeError("PredictorSession is closed")
+            _shape(x)
+            with closing(self._batches(x)) as batches:
+                yield batches
+
+    def _batches(self, x):
+        for start in range(0, len(x), self.batch_size):
+            batch = self.input_spec.validate(
+                x[start : start + self.batch_size], allow_extrapolation=self.allow_extrapolation
+            )
+            if not batch.flags.writeable:
+                batch = batch.copy()
+            with torch.inference_mode():
+                tensor = torch.as_tensor(batch, device=self.device)
+
+                def predictions():
+                    for index, path in enumerate(self.checkpoints):
+                        member = (
+                            self._members[index]
+                            if self.memory_policy == "resident"
+                            else load_predictor(
+                                path, self.device, expected_file_sha256=self._file_hashes[index]
+                            )
+                        )
+                        if member.artifact_contract_sha256 != self._contract_hashes[index]:
+                            raise ValueError(
+                                "Checkpoint contract changed after session construction; create a new session"
+                            )
+                        value = _validate_prediction(member(tensor), batch.shape)
+                        if self.memory_policy == "sequential":
+                            del member
+                        yield value
+
+                with closing(predictions()) as values:
+                    mean, spread = _ensemble_moments(values)
+                result = mean.cpu().numpy()
+                std = spread.cpu().numpy()
+            if not np.isfinite(result).all() or not np.isfinite(std).all():
+                raise ArithmeticError("Ensemble prediction contains nonfinite values")
+            yield result, std
+
+    def iter_predict(self, x):
+        """Hold the session from first iteration through exhaustion or close."""
+        with self._prediction(x) as batches:
+            yield from batches
+
     def predict(self, x):
-        with closing(self.iter_predict(x)) as predictions:
-            chunks = list(predictions)
-        return tuple(np.concatenate([item[index] for item in chunks]) for index in (0, 1))
+        with self._prediction(x) as batches:
+            chunks = list(batches)
+            return tuple(np.concatenate([item[index] for item in chunks]) for index in (0, 1))
 
     def predict_to_file(self, x, path):
         """Write compressed output through temporary maps, bounded by batch size."""
-        shape = _shape(x)
-        path = Path(path)
+        with self._prediction(x) as batches:
+            return self._write_predictions(batches, x.shape, Path(path))
+
+    def _write_predictions(self, batches, shape, path):
         if path.suffix.lower() != ".npz":
             raise ValueError("Prediction output must have the .npz extension")
         if path.resolve() in self.checkpoints:
@@ -264,11 +279,10 @@ class PredictorSession:
                     for name in ("temperature.npy", "std.npy")
                 ]
                 start = 0
-                with closing(self.iter_predict(x)) as predictions:
-                    for mean, std in predictions:
-                        stop = start + len(mean)
-                        arrays[0][start:stop], arrays[1][start:stop] = mean, std
-                        start = stop
+                for mean, std in batches:
+                    stop = start + len(mean)
+                    arrays[0][start:stop], arrays[1][start:stop] = mean, std
+                    start = stop
                 metadata = {
                     "prediction_schema_version": 2,
                     "input_spec": self.input_spec.to_dict(),
@@ -286,16 +300,10 @@ class PredictorSession:
         return path
 
     def close(self):
-        """Release resident members; reject closing while an iterator is active."""
-        if not self._lock.acquire(blocking=False):
-            raise RuntimeError(
-                "PredictorSession is already in use; exhaust or close its active iterator first"
-            )
-        try:
+        """Release resident members only when no operation is in progress."""
+        with self._exclusive():
             self._members.clear()
             self._closed = True
-        finally:
-            self._lock.release()
 
     def __enter__(self):
         if self._closed:

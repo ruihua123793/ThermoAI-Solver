@@ -82,7 +82,7 @@ def _kernels():
         module = cp.RawModule(code=code, backend="nvrtc", options=("--std=c++11",))
         return {
             name: module.get_function(name)
-            for name in ("jacobi_naive", "jacobi_shared", "residual_field", "residual_reduce")
+            for name in ("jacobi_naive", "jacobi_shared", "residual_reduce")
         }
     except Exception as exc:
         # CuPy exposes different exception classes for loader, driver and JIT
@@ -90,38 +90,51 @@ def _kernels():
         raise GPUUnavailableError(f"CUDA kernel compilation failed: {exc}") from exc
 
 
-def _validate(source, boundary, k, lx, ly, block):
-    source = real_array(source, name="source")
-    boundary = real_array(boundary, name="boundary")
-    if source.ndim != 2 or min(source.shape) < 3 or boundary.shape != source.shape:
-        raise ValueError("source and boundary must have equal 2D shape (ny,nx), both >=3")
-    if source.size > np.iinfo(np.int32).max:
-        raise ValueError("Grid exceeds CUDA kernel integer indexing")
-    if any(real_scalar(v, name=name) <= 0 for name, v in (("k", k), ("lx", lx), ("ly", ly))):
-        raise ValueError("k, lx, ly must be finite and positive")
-    if (
-        len(block) != 2
-        or any(isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v <= 0 for v in block)
-        or math.prod(int(v) for v in block) > 1024
-    ):
-        raise ValueError("block must contain two positive integers, product <=1024")
-    return source, boundary
-
-
-def _stencil(shape, k, lx, ly):
-    ny, nx = shape
+def _pair(values, name, minimum):
+    message = f"{name} must contain two integer dimensions >= {minimum}"
     try:
-        ax, ay = ((nx - 1) / lx) ** 2, ((ny - 1) / ly) ** 2
-        inverse_k = 1 / k
-        inverse_diagonal = 1 / (2 * (ax + ay))
-        values = (ax, ay, inverse_k, inverse_diagonal, k * ax, k * ay, k * (2 * (ax + ay)))
+        first, second = values
+    except (TypeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    for value in (first, second):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < minimum:
+            raise ValueError(message)
+    # Python integers avoid overflow in products and launch-size arithmetic.
+    return int(first), int(second)
+
+
+def validate_cuda_layout(shape, *, k=1.0, lx=1.0, ly=1.0, block=(16, 16)):
+    """Check both CUDA backends' grid and stencil before array or device allocation."""
+    shape = _pair(shape, "shape", 3)
+    if math.prod(shape) > np.iinfo(np.int32).max:
+        raise ValueError("Grid exceeds CUDA integer indexing")
+    block = _pair(block, "block", 1)
+    if math.prod(block) > 1024:
+        raise ValueError("block product must not exceed 1024")
+    ny, nx = shape
+    if (ny - 1) // block[1] + 1 > 65535:
+        raise ValueError("Grid exceeds CUDA y-axis launch limit")
+    k, lx, ly = (real_scalar(v, name=name) for name, v in (("k", k), ("lx", lx), ("ly", ly)))
+    if min(k, lx, ly) <= 0:
+        raise ValueError("k, lx and ly must be finite and positive")
+    dx, dy = lx / (nx - 1), ly / (ny - 1)
+    try:
+        cx, cy = k / dx / dx, k / dy / dy
+        diagonal = 2 * (cx + cy)
     except (OverflowError, ZeroDivisionError) as exc:
         raise ValueError(
             "Grid spacing or conductivity produces unrepresentable coefficients"
         ) from exc
-    if not all(math.isfinite(v) and v > 0 for v in values):
+    if not all(math.isfinite(v) and v > 0 for v in (cx, cy, diagonal)):
         raise ValueError("Grid spacing or conductivity produces unrepresentable coefficients")
-    return ax, ay, inverse_k, inverse_diagonal
+    return shape, block, k, lx, ly, (cx, cy, diagonal)
+
+
+def _fields(source, boundary, shape):
+    source, boundary = np.asarray(source), np.asarray(boundary)
+    if source.shape not in ((), shape) or boundary.shape not in ((), shape):
+        raise ValueError("source and boundary must be scalars or match the workspace shape")
+    return real_array(source, name="source"), real_array(boundary, name="boundary")
 
 
 class CudaWorkspace:
@@ -129,26 +142,9 @@ class CudaWorkspace:
 
     def __init__(self, shape, *, k=1.0, lx=1.0, ly=1.0, block=(16, 16), shared=False):
         shared = boolean(shared, name="shared")
-        if len(shape) != 2 or any(
-            isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 3 for v in shape
-        ):
-            raise ValueError("shape must contain two integer dimensions >=3")
-        # NumPy fixed-width integers can wrap in math.prod or launch-size
-        # arithmetic. Normalize validated dimensions before doing either.
-        shape = tuple(int(v) for v in shape)
-        if math.prod(shape) > np.iinfo(np.int32).max:
-            raise ValueError("Grid exceeds CUDA integer indexing")
-        k, lx, ly = (real_scalar(v, name=name) for name, v in (("k", k), ("lx", lx), ("ly", ly)))
-        if min(k, lx, ly) <= 0:
-            raise ValueError("k, lx and ly must be finite and positive")
-        if len(block) != 2 or any(
-            isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 1 for v in block
-        ):
-            raise ValueError("block must contain two positive integers")
-        block = tuple(int(v) for v in block)
-        if math.prod(block) > 1024:
-            raise ValueError("block product must not exceed 1024")
-        self.ax, self.ay, inverse_k, inverse_diagonal = _stencil(shape, k, lx, ly)
+        shape, block, k, lx, ly, stencil = validate_cuda_layout(
+            shape, k=k, lx=lx, ly=ly, block=block
+        )
         self.cp = _cupy()
         self.device_id = self.cp.cuda.Device().id
         self.shape = shape
@@ -172,16 +168,11 @@ class CudaWorkspace:
         self.new = self.cp.empty(self.shape, dtype=self.cp.float64)
         self.source = self.cp.empty(self.shape, dtype=self.cp.float64)
         self.reduce_blocks = min((nx * ny + 255) // 256, 1024)
-        self.partial_sum = self.cp.empty(self.reduce_blocks, dtype=self.cp.float64)
-        self.partial_max = self.cp.empty(self.reduce_blocks, dtype=self.cp.float64)
-        self.arguments = (
-            np.int32(nx),
-            np.int32(ny),
-            np.float64(self.ax),
-            np.float64(self.ay),
-            np.float64(inverse_k),
-            np.float64(inverse_diagonal),
-        )
+        self.partial = self.cp.empty((2, self.reduce_blocks), dtype=self.cp.float64)
+        self.partial_sum, self.partial_max = self.partial[0], self.partial[1]
+        cx, cy, diagonal = stencil
+        self.geometry = (np.int32(nx), np.int32(ny), np.float64(cx), np.float64(cy))
+        self.arguments = (*self.geometry, np.float64(diagonal))
         self._last_temperature = None
         self._lock = threading.Lock()
 
@@ -190,20 +181,9 @@ class CudaWorkspace:
         self.kernels["residual_reduce"](
             (self.reduce_blocks,),
             (256,),
-            (
-                self.old,
-                self.source,
-                self.partial_sum,
-                self.partial_max,
-                np.int32(nx),
-                np.int32(ny),
-                np.float64(self.ax),
-                np.float64(self.ay),
-                np.float64(self.k),
-            ),
+            (self.old, self.source, self.partial_sum, self.partial_max, *self.geometry),
         )
-        maxima = self.cp.asnumpy(self.partial_max)
-        sums = self.cp.asnumpy(self.partial_sum)
+        sums, maxima = self.cp.asnumpy(self.partial)
         if not np.isfinite(maxima).all() or not np.isfinite(sums).all():
             raise ArithmeticError("Non-finite CUDA residual")
         maximum = float(np.max(maxima))
@@ -228,30 +208,37 @@ class CudaWorkspace:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("CudaWorkspace is already in use")
         try:
-            source, boundary = _validate(source, boundary, self.k, self.lx, self.ly, self.block)
-            if source.shape != self.shape:
-                raise ValueError("Workspace shape changed; create a new workspace")
+            source, boundary = _fields(source, boundary, self.shape)
             atol, rtol, max_iterations, check_every = solver_settings(
                 atol, rtol, max_iterations, check_every
             )
             warm_start = boolean(warm_start, name="warm_start")
-            if initial_temperature is None and warm_start:
-                initial_temperature = self._last_temperature
-            if initial_temperature is None:
-                initial = np.zeros(self.shape, dtype=np.float64)
-            else:
-                initial = real_array(initial_temperature, name="initial_temperature", copy=True)
-                if initial.shape != self.shape:
+            if initial_temperature is not None:
+                if np.shape(initial_temperature) != self.shape:
                     raise ValueError(
                         "initial_temperature must be finite and match the workspace shape"
                     )
-            initial[0, :], initial[-1, :] = boundary[0, :], boundary[-1, :]
-            initial[:, 0], initial[:, -1] = boundary[:, 0], boundary[:, -1]
+                initial = real_array(initial_temperature, name="initial_temperature", copy=True)
+            elif warm_start and self._last_temperature is not None:
+                # Only edges are overwritten before a solve. A failed solve leaves
+                # the cached interior intact and every solve reinstates its edges.
+                initial = self._last_temperature
+            else:
+                initial = np.zeros(self.shape, dtype=np.float64)
+            if boundary.ndim == 0:
+                initial[0, :] = initial[-1, :] = boundary.item()
+                initial[:, 0] = initial[:, -1] = boundary.item()
+            else:
+                initial[0, :], initial[-1, :] = boundary[0, :], boundary[-1, :]
+                initial[:, 0], initial[:, -1] = boundary[:, 0], boundary[:, -1]
             started = perf_counter()
             with self.cp.cuda.Device(self.device_id):
                 self.old.set(initial)
-                self.new.set(initial)
-                self.source.set(source)
+                self.cp.copyto(self.new, self.old)
+                if source.ndim == 0:
+                    self.source.fill(source.item())
+                else:
+                    self.source.set(source)
                 initial_residual, rms = self._norms()
                 maximum = initial_residual
                 threshold = atol + rtol * initial_residual
@@ -276,13 +263,15 @@ class CudaWorkspace:
                                 break
                 event_end.record()
                 event_end.synchronize()
-                maximum, rms = self._norms()
+                # Initial convergence and every loop exit already have current norms.
                 temperature = self.cp.asnumpy(self.old)
                 loop_seconds = self.cp.cuda.get_elapsed_time(event_start, event_end) / 1000
             if not np.isfinite(temperature).all():
                 raise ArithmeticError("Non-finite CUDA solution")
             converged = maximum <= threshold
-            self._last_temperature = temperature.copy()
+            # Reuse our input buffer without aliasing the array returned to the caller.
+            np.copyto(initial, temperature)
+            self._last_temperature = initial
             return {
                 "temperature": temperature,
                 "iterations": iterations,
@@ -306,6 +295,7 @@ def solve_cuda(
     source,
     boundary,
     *,
+    shape=None,
     k=1.0,
     lx=1.0,
     ly=1.0,
@@ -319,13 +309,16 @@ def solve_cuda(
     initial_temperature=None,
 ):
     """One-shot CUDA Jacobi; use CudaWorkspace to reuse device allocations."""
-    source, boundary = _validate(source, boundary, k, lx, ly, block)
     if boundary_types is not None and (
         len(boundary_types) != 4 or any(t != "dirichlet" for t in boundary_types)
     ):
         raise ValueError("CUDA requires four Dirichlet boundaries")
+    if shape is None:
+        shape = np.shape(source) or np.shape(boundary)
+    shape, block, k, lx, ly, _ = validate_cuda_layout(shape, k=k, lx=lx, ly=ly, block=block)
+    source, boundary = _fields(source, boundary, shape)
     started = perf_counter()
-    workspace = CudaWorkspace(source.shape, k=k, lx=lx, ly=ly, block=block, shared=shared)
+    workspace = CudaWorkspace(shape, k=k, lx=lx, ly=ly, block=block, shared=shared)
     result = workspace.solve(
         source,
         boundary,

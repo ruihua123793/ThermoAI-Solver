@@ -54,7 +54,11 @@ python/thermoai/
   backends.py             后端能力查询、选择规则及后端异常
   gpu.py                  CuPy/NVRTC 工作区、设备校验及执行
   contracts.py            不依赖 PyTorch 的 InputSpec / ModelSpec
-  dataset.py              物理编码、数据校验与正式数据生成入口
+  dataset.py              保留原有数据集导入路径和模块入口
+  data/encoding.py        按物理区域编码六通道输入
+  data/generation.py      生成样本并调用 CPU 求解器计算标签
+  data/validation.py      检查数据协议和固定温度边界
+  data/storage.py         读写 NPZ、管理 NPY 映射、计算指纹
   cli.py                  安装后的数据、训练和预测命令
   kernels/                原生 CUDA 和 NVRTC 共同使用的内核源码
   ml/models.py            FNO 网络与频域层
@@ -65,10 +69,13 @@ python/thermoai/
   ml/training.py          可选的训练编排、优化和最佳模型保存
 scripts/                  PowerShell 构建入口及三个 Python CLI 薄入口
 cmake/                    C++ 安装包的 find_package 配置
-.github/workflows/        构建、安装和公开接口的持续集成检查
+.github/workflows/        编排持续集成任务
+.github/checks/           安装包、数值、数据和推理回归检查，仅供 CI 使用
 ```
 
-C++ 的 `LinearOperator` 定义 `apply(x)`，通用 Jacobi/CG 只依赖算子、向量和求解配置；热传导离散系统实现这个接口。CG 要求对称正定算子，可通过 C++ 公共接口传入固定的对称正定 `Preconditioner`，也提供 `DiagonalPreconditioner`。Jacobi 另外要求算子提供对角线。`LinearWorkspace` 保存可复用的工作向量，由调用方独占。
+C++ 的 `LinearOperator` 提供 `apply()` 和 `residual()`。后者默认计算 `b - Ax`，热传导算子覆写它，直接按各面温差计算物理残差。CG 要求对称正定算子，支持固定的对称正定预条件器，包括 `DiagonalPreconditioner`。Jacobi 还要求算子提供对角线。`LinearWorkspace` 由调用方独占。
+
+从 0.4.x 升级到 0.5.0 时，已有算子可沿用默认残差实现。由于 C++ 虚函数表和绑定输入处理已变化，须重新编译原生扩展以及依赖本库的 C++ 程序，避免混用旧二进制文件。
 
 Python 的依赖方向为 CLI → 数值或 ML 用例 → 契约及运行时。数值模块不依赖 PyTorch；推理模块不导入训练编排和优化器。底层求解与预测模块不会反向依赖 CLI。新增物理离散、后端或模型时，应分别扩展对应边界，保持输入协议和公共结果类型一致。
 
@@ -115,7 +122,9 @@ with SolverSession(problem, method="cg", backend="cpu", warm_start=True) as sess
 
 `SolverSession` 固定节点数、区域尺寸、`k`、边界类型以及后端配置，缓存算子和缓冲区；热源、边界温度和 Neumann 梯度可以更新。修改固定项需要新建会话。默认 `warm_start=True`，使用上一次返回的有限迭代解，即使上次达到迭代上限也可继续；`initial_temperature` 显式初值优先于缓存，`warm_start=False` 则跳过缓存。
 
-会话将几何和材料参数保存为独立数值快照。即使参数来自可变的 NumPy 零维数组，原地修改它们也会被识别并要求重新创建会话。
+会话保存几何和材料参数的独立数值快照。在展开字段前先检查固定参数、边界支持及 CUDA 索引和启动布局。即使原参数是可变的 NumPy 零维数组，原地修改后也会要求重新创建会话。可表示的网格仍需满足实际内存和显存容量。
+
+`solve()` 和 `SolverSession` 可将标量热源、边界值直接传入后端。CPU 绑定在释放 GIL 前写入自有缓冲区，C++ 核心仅在本次求解期间借用字段。直接使用 C++ 会话时，调用返回前应保持输入不变。显式调用 `HeatProblem.arrays()` 仍会生成两个完整的连续 float64 数组。传入 `expand_scalars=False` 时，标量保留为零维数组，便于直接广播到目标字段。
 
 同一数值会话拒绝并发 `solve()`；每个并发任务应使用独立会话。返回的温度数组独立于内部工作区，不会被下一次求解覆盖。`close()` 等待当前调用完成并释放会话引用，之后不能继续求解；推荐使用 `with` 管理生命周期。
 
@@ -127,7 +136,9 @@ residual_linf <= atol + rtol * initial_residual_linf
 
 `residual_rms` 为内部未知节点的残差均方根。CG 会重新计算真实残差确认收敛，`check_every` 控制周期性检查；两种容差必须为有限实数、非负，且不能同时为零。迭代次数必须为正整数；布尔开关只接受 `True` 或 `False`，不会将字符串 `"false"` 当成启用。
 
-CG 在算子乘法前按二进制幂缩放方向，并用尾数和指数计算点积、步长及向量乘积，减少极端材料和热源造成的中间上溢或下溢。CPU/GPU 残差 RMS 使用缩放平方和，避免仅因平方运算而溢出。CPU 混合边界直接组装消元后的对角线，右端项使用补偿求和，Neumann 角点使用稳定均值。网格、物理离散系数和算子中间结果仍须满足各后端的浮点表示范围；不可表示的 CUDA 系数会明确拒绝，不能将归零系数当作收敛。缩放不替代病态系统所需的预条件处理。
+CG 用二进制幂缩放方向向量，并用尾数和指数计算点积与步长。CPU 热算子逐面累加温差和补偿项，单独处理已消元的 Neumann 面。两条 CUDA 路径共用差值补偿和分块归约，每次残差检查最多传回 1024 组缩放平方和与最大值，共 16 KiB。最终温度场仍需完整传回。各求解器复用与当前迭代解对应的残差，CG 提前中断时会按需补算。
+
+极端长宽比仍可能使 Jacobi 的更新小于浮点分辨率。此时应检查 `converged` 和残差，必要时调整网格或预条件器。对不具备有限浮点表示的离散系数，求解器会拒绝计算。
 
 `SolverResult` 提供温度、迭代次数、残差、计时、`converged` 和 `termination_reason`。停止原因为 `converged`、`max_iterations` 或 `breakdown`。默认未收敛抛出 `SolverConvergenceError`，其 `.result` 保留诊断结果；需要自行处理状态时使用 `allow_nonconvergence=True`。非法输入、不可用设备和计算中的非有限值仍会作为异常报告。
 
@@ -146,7 +157,7 @@ cmake --install build --prefix install
 安装提供公共头文件、库、CLI 和可迁移的 CMake 配置。消费项目使用：
 
 ```cmake
-find_package(ThermoAI 0.4 CONFIG REQUIRED COMPONENTS core)
+find_package(ThermoAI 0.5 CONFIG REQUIRED COMPONENTS core)
 target_link_libraries(your_target PRIVATE ThermoAI::core)
 ```
 
@@ -158,7 +169,7 @@ Windows MinGW/Ninja 的下游消费项目若位于中文路径，绝对静态库
 
 `thermoai_cli --help` 列出参数。CLI 接受常量热源和四边固定温度，输出 JSON 求解状态，可用 `--output temperature.csv` 写出 `x,y,T`。底边和顶边拥有四个角点。未收敛退出码为 2，输入或运行错误为 1。
 
-原生 CUDA 是可选构建：配置 `-DTHERMOAI_ENABLE_CUDA=ON`，并按目标设备指定 `CMAKE_CUDA_ARCHITECTURES`；需要 CUDA 编译工具链及兼容宿主编译器。启用后导出 `ThermoAI::cuda`，消费方可要求 `COMPONENTS core cuda`。Python 安装时也可传入 `-Ccmake.define.THERMOAI_ENABLE_CUDA=ON`。原生 CUDA 路径仍需在目标编译器、工具链和 GPU 组合上单独验收；默认 CPU CI 不覆盖它。NVRTC 路径直接编译包内内核，不要求安装原生 `nvcc` 工具链。
+原生 CUDA 需要兼容的宿主编译器和 CUDA 工具链。配置 `-DTHERMOAI_ENABLE_CUDA=ON` 并按目标设备设置 `CMAKE_CUDA_ARCHITECTURES`，或在 Python 安装时传入 `-Ccmake.define.THERMOAI_ENABLE_CUDA=ON`。消费项目请求 `COMPONENTS core cuda` 并链接 `ThermoAI::cuda`。开发树和安装树统一使用 `#include <thermoai/cuda/cuda_solver.hpp>`。NVRTC 直接编译包内的内核，无需安装原生 `nvcc` 工具链。
 
 `Dockerfile` 构建已安装的 CPU Python 包和 C++ CLI，以 `thermoai_cli` 为默认入口。
 
@@ -171,7 +182,9 @@ FNO 输入为 `N6HW`，输出温度为 `N1HW`。输入六通道顺序固定为 `
 - `InputSpec` 记录 schema 版本、通道顺序、区域、材料和边界类型、单位声明及数值适用范围。校验正的样本内常数 `k`、四边掩码、内部为零的边界温度通道、坐标、形状和有限值。单位字段是协议声明，不执行自动单位换算。
 - `ModelSpec` 完整记录 `kind`、`architecture_version`、`in_channels`、`width`、`modes`、`depth` 和 `padding`，加载时不能依赖隐式网络默认值。
 
-坐标通道按 `InputSpec.domain` 的物理跨度检查，容差不随坐标原点偏移而放大。域端点与每个轴的网格节点必须能表示为互不重合的有限 float32 坐标；可使用 `np.linspace(lower, upper, nodes, dtype=np.float32)` 从协议声明的端点生成坐标。
+使用 `encode_problem(problem, input_spec=spec)` 时，`lx`、`ly` 需要与 `spec.domain` 的两个跨度匹配。编码器从协议给出的原点生成坐标，校验容差按物理跨度计算。每个轴的坐标都要能以有限 float32 严格递增地表示。
+
+热导率、热源和边界温度按模型的 float32 精度检查闭区间。非零范围端点转换后如溢出或下溢为零，协议会被拒绝。固定温度边界的输入与标签转换为 float32 后须逐点一致。旧数据中曾因固定绝对容差而通过的越界值需要重新核对。
 
 新模型默认 `architecture_version=2`，小网格裁剪负频率时始终从靠近零频率的一端匹配权重。版本 1 的已有权重可在补边后高度至少为 `2*modes` 的网格上继续使用；更小网格会明确报错，需要显式迁移模型，避免悄悄改变旧权重的含义。
 
@@ -184,7 +197,16 @@ FNO 输入为 `N6HW`，输出温度为 `N1HW`。输入六通道顺序固定为 `
 | NPZ | `x_train`、`y_train`、`x_val`、`y_val`、`metadata_json` | 加载时解压数组进入内存，适合较小数据 |
 | NPY 目录 | 四个同名 `.npy` 和 `metadata.json` | 通过只读内存映射分批读取，适合较大数据 |
 
-数据加载器核对 schema、InputSpec、样本数、训练/验证网格、标签的 float32 可表示性以及标签边界一致性。`load_dataset()` 保持返回数组与元数据的两项接口；`load_dataset_snapshot()` 另返回同次加载对应的 SHA-256。NPZ 从同一文件句柄计算指纹并加载；目录形式在哈希、映射和校验期间核对文件状态，使用返回的只读映射期间必须保持源文件不变。正式数据入口 `thermoai-data` 使用 CPU CG 生成标签；`--format directory` 选择 NPY 目录。生成器逐样本写入暂存映射，全部写入、刷新并关闭成功后再发布结果，失败时保留已有目标文件。
+数据加载器核对协议、样本数、网格、温度范围和标签边界。`load_dataset()` 保持数组与元数据的两项返回值，`load_dataset_snapshot()` 另返回同次加载的 SHA-256。需要自动释放 NPY 映射时建议使用上下文管理器。
+
+```python
+from thermoai.dataset import open_dataset
+
+with open_dataset("data/thermal.npz") as (arrays, metadata, fingerprint):
+    print(arrays["x_train"].shape, fingerprint)
+```
+
+映射及其视图只在上下文内有效，退出后仍需保留的值请提前复制。NPZ 在同一文件句柄上计算指纹和加载，NPY 目录在哈希、映射和校验时核对文件状态。使用映射期间须保持源文件不变。`thermoai-data` 使用 CPU CG 生成标签，`--format directory` 选择 NPY 目录。生成器在刷新并关闭暂存映射后发布结果。
 
 权重协议 `schema_version=1` 保存完整 `ModelSpec`、`InputSpec`、归一化统计、模型参数、数据 SHA-256、软件版本及训练信息。保存和读取共用参数契约检查，核对键、形状、类型、布局与有限值，避免发布无法加载的文件。实数参数固定为 float32，频域参数为 complex64，不受进程全局默认浮点类型影响。加载时拒绝未知 schema/架构版本、缺失配置、非法归一化以及不匹配权重。未版本化的历史权重不会自动推断配置，必须显式离线迁移后使用。
 
@@ -216,7 +238,9 @@ with PredictorSession(["member1.pt", "member2.pt"], device="cpu",
 
 会话在创建时固定各模型的完整文件摘要；顺序模式每次重新加载都核对摘要，即使架构和归一化未变，也会拒绝被替换的权重。更新模型后应新建会话。预测元数据 `prediction_schema_version=2` 同时记录 `checkpoint_contracts` 和 `checkpoint_files_sha256`，分别标识协议和实际使用的模型文件。
 
-`predict()` 返回完整结果，内存随样本数增长；`iter_predict()` 逐批返回均值和标准差；`predict_to_file()` 将输出写入临时 NPY 映射再压缩为 NPZ，全部映射刷新并关闭成功后才替换目标，失败时保留旧输出；不允许将输出指向会话使用的 checkpoint。此方式避免积累完整结果列表，但需要足够的暂存磁盘空间。会话配置只读，同实例并发调用会立即报错。活跃迭代器应消费完毕或显式调用其 `close()`；在此之前关闭会话也会报错。关闭会话后不能再次预测或进入上下文。
+`predict()` 返回完整结果，内存随样本数增长。`iter_predict()` 逐批返回均值和标准差，首次迭代后独占会话，须消费完毕或显式关闭迭代器。`predict_to_file()` 从创建临时映射到压缩、关闭、替换目标文件全程独占会话。输出不得覆盖当前会话使用的 checkpoint。写出时需预留暂存磁盘空间。
+
+同一会话忙碌时，再次预测或调用 `close()` 会立即报错。关闭后无法继续预测。不同会话之间没有路径锁，并行任务应使用不同的输出文件。
 
 正式训练能力保留在独立的 `ml/training.py`，通过 `thermoai-train` 或 `train_ensemble()` 显式调用。其职责是训练集归一化、成员种子管理、验证集选优、早停和版本化保存；使用同次数据加载返回的指纹，并在每个成员开始和发布 checkpoint 前核对源数据未变。流程在成功或异常退出时均关闭自己加载的数据映射。推理不调用此流程。各 CLI 的完整参数见 `--help`。仓库不附带已训练模型，也不将训练作为安装或验证步骤。
 
@@ -229,4 +253,8 @@ ruff check python scripts
 ruff format --check python scripts
 ```
 
-CI 检查 Python 静态规则和格式，并使用 clang-format 22.1 检查 C++/CUDA 格式；在 Ubuntu/Windows、Python 3.11/3.13 上构建 wheel、安装后调用公开数值 API，并检验 C++ 安装包迁移后的 `find_package`。回归检查覆盖复数拒绝、极端热源量级以及未训练网络的频率裁剪和模型文件一致性。检查不依赖 GPU、不下载模型权重，也不执行模型训练。CUDA、目标硬件性能和模型预测精度需要各自的部署验收。
+CI 在 Ubuntu 和 Windows 上使用 Python 3.11、3.13，从源码分发包构建 wheel，检查安装后的 API、解析解、极薄网格、浮点抵消、内存分配顺序、偏移坐标、数据边界和映射释放。C++ 消费项目验证安装迁移、算子调用次数以及 CMake 精确版本。推理检查使用未训练的临时模型，覆盖文件替换、并发互斥与异常恢复。默认任务不训练模型，不要求 GPU。
+
+项目版本统一写在 `pyproject.toml`。发布标签应使用 `vX.Y.Z`，标签构建会核对安装版本。CI 不会自动创建标签或发布软件包。
+
+在 GitHub Actions 手动触发 `Build and validate` 并勾选 `check_cuda`，可在带 `linux`、`x64`、`cuda` 标签的自托管运行器上验证原生 CUDA 和 NVRTC。仅对可信代码启用此选项。运行器需要可用的 NVIDIA GPU、驱动、CUDA 12 工具链及兼容的 C++ 编译器。

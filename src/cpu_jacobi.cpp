@@ -13,30 +13,29 @@ LinearSolveResult solve_linear_jacobi(const LinearOperator &op, const std::vecto
         if (value == 0)
             throw std::invalid_argument("Jacobi requires a nonzero diagonal");
     LinearSolveResult result;
-    auto norms = linear_residual_norms(op, rhs, workspace.x, workspace);
+    auto norms = linear_residual_norms(op, rhs, workspace.x, workspace, &workspace.residual);
     detail::set_initial_status(result, norms, config);
     for (std::size_t step = 0; !result.converged && step < config.max_iterations; ++step) {
         const auto iteration = step + 1;
         // x + D^-1(b-Ax) works for any operator exposing a diagonal.
         for (std::size_t n = 0; n < op.size(); ++n) {
-            workspace.next[n] =
-                workspace.x[n] + (rhs[n] - workspace.product[n]) / workspace.diagonal[n];
+            workspace.next[n] = workspace.x[n] + workspace.residual[n] / workspace.diagonal[n];
             if (!std::isfinite(workspace.next[n]))
                 throw std::runtime_error("Nonfinite Jacobi update");
         }
         workspace.x.swap(workspace.next);
         result.iterations = iteration;
-        // The new product is also needed by the next Jacobi update.
+        // All exit paths have norms for the last iterate. Unchecked iterations
+        // still need the residual vector for the next Jacobi update.
         if (iteration == 1 || iteration % config.check_every == 0 ||
             iteration == config.max_iterations) {
-            norms = linear_residual_norms(op, rhs, workspace.x, workspace);
+            norms = linear_residual_norms(op, rhs, workspace.x, workspace, &workspace.residual);
             result.converged = norms.second <= result.stopping_threshold;
         } else {
-            op.apply(workspace.x, workspace.product);
-            detail::validate_vector(workspace.product, op.size(), "Operator product");
+            op.residual(rhs, workspace.x, workspace.residual);
+            detail::validate_vector(workspace.residual, op.size(), "Jacobi residual");
         }
     }
-    norms = linear_residual_norms(op, rhs, workspace.x, workspace);
     detail::finish_status(result, norms);
     result.solution = workspace.x;
     result.elapsed_seconds =

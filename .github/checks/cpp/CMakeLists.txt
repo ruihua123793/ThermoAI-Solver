@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.20)
+project(ThermoAIConsumer LANGUAGES CXX)
+set(components core)
+if(CHECK_CUDA)
+  list(APPEND components cuda)
+endif()
+# Assert that package metadata follows the same version as the wheel.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../../../pyproject.toml" version_line
+     REGEX "^version[ \t]*=")
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" expected "${version_line}")
+find_package(ThermoAI ${expected} EXACT CONFIG REQUIRED COMPONENTS ${components})
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE ThermoAI::core)
+if(CHECK_CUDA)
+  target_compile_definitions(consumer PRIVATE CHECK_CUDA)
+  target_link_libraries(consumer PRIVATE ThermoAI::cuda)
+endif()

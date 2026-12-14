@@ -18,6 +18,7 @@ std::pair<double, double> residual_norms(const HeatProblem &, const std::vector<
 
 // Reuse an operator and working buffers for fixed geometry, k and boundary types.
 // Source, boundary values and normal gradients may change between calls.
+// Inputs are borrowed only during solve() and must stay fixed until it returns.
 // Warm starts use the last finite iterate, including a result that hit its
 // iteration limit. An explicit initial field takes priority. Concurrent calls
 // to solve()/reset() are rejected; use a separate session for each worker.

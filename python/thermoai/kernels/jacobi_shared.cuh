@@ -1,9 +1,8 @@
 // Shared-memory Jacobi stencil with cooperative tile and halo loading.
 // Used by the native CUDA library and the Python NVRTC backend.
 extern "C" __global__ void jacobi_shared(const double *old_t, double *new_t, const double *q,
-                                         const int nx, const int ny, const double ax,
-                                         const double ay, const double inv_k,
-                                         const double inv_diag) {
+                                         const int nx, const int ny, const double cx,
+                                         const double cy, const double diagonal) {
     extern __shared__ double tile[];
     const int bx = blockDim.x, by = blockDim.y, stride = bx + 2;
     const int local_id = threadIdx.y * bx + threadIdx.x;
@@ -19,8 +18,7 @@ extern "C" __global__ void jacobi_shared(const double *old_t, double *new_t, con
     const int j = blockIdx.y * by + threadIdx.y;
     if (i > 0 && i < nx - 1 && j > 0 && j < ny - 1) {
         const int t = (threadIdx.y + 1) * stride + threadIdx.x + 1;
-        new_t[j * nx + i] = (ax * (tile[t - 1] + tile[t + 1]) +
-                             ay * (tile[t - stride] + tile[t + stride]) + q[j * nx + i] * inv_k) *
-                            inv_diag;
+        const int p = j * nx + i;
+        new_t[p] = stencil(tile + t, stride, q[p], cx, cy) / diagonal;
     }
 }

@@ -14,6 +14,10 @@ class LinearOperator {
     virtual ~LinearOperator() = default;
     virtual std::size_t size() const = 0;
     virtual void apply(const std::vector<double> &x, std::vector<double> &out) const = 0;
+    // Default b-Ax. Structured operators can evaluate the same residual before
+    // large, nearly equal contributions have been rounded into b and Ax.
+    virtual void residual(const std::vector<double> &rhs, const std::vector<double> &x,
+                          std::vector<double> &out) const;
     virtual void diagonal(std::vector<double> &out) const;
 };
 

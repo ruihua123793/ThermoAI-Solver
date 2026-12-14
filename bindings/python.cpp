@@ -1,9 +1,12 @@
 #include "thermoai/solver.hpp"
 #if defined(THERMOAI_HAS_NATIVE_CUDA) && THERMOAI_HAS_NATIVE_CUDA
-#include "cuda_solver.hpp"
+#include "thermoai/cuda/cuda_solver.hpp"
 #endif
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -44,21 +47,45 @@ void require_shape(const Array &array, const thermoai::Grid2D &grid, const char 
         array.shape(1) != static_cast<py::ssize_t>(grid.nx))
         throw std::invalid_argument(std::string(name) + " must have shape (ny,nx)");
 }
+struct InputFields {
+    Array source, boundary;
+    std::array<double, 4> gradients;
+    static void validate(const Array &field, const thermoai::Grid2D &grid, const char *name) {
+        if (field.ndim() != 0)
+            require_shape(field, grid, name);
+        else if (!std::isfinite(*field.data()))
+            throw std::invalid_argument(std::string(name) + " scalar must be finite");
+    }
+    static void copy_field(const Array &field, std::vector<double> &out) {
+        if (field.ndim() == 0)
+            std::fill(out.begin(), out.end(), *field.data());
+        else
+            std::copy_n(field.data(), out.size(), out.begin());
+    }
+    InputFields(const thermoai::Grid2D &grid, const py::object &source_value,
+                const py::object &boundary_value, const std::vector<double> &normal_gradients)
+        : source(real_field(source_value, "Source")),
+          boundary(real_field(boundary_value, "Boundary")) {
+        validate(source, grid, "Source");
+        validate(boundary, grid, "Boundary");
+        if (normal_gradients.size() != gradients.size())
+            throw std::invalid_argument("Four normal gradients are required");
+        std::copy(normal_gradients.begin(), normal_gradients.end(), gradients.begin());
+    }
+    void snapshot(thermoai::HeatProblem &problem) const {
+        copy_field(source, problem.source);
+        copy_field(boundary, problem.boundary);
+        problem.normal_gradients = gradients;
+    }
+};
 thermoai::HeatProblem make_problem(const thermoai::Grid2D &grid, double k,
                                    const py::object &source_value, const py::object &boundary_value,
                                    const std::array<thermoai::BoundaryType, 4> &types,
                                    const std::vector<double> &gradients) {
-    auto source = real_field(source_value, "Source");
-    auto boundary = real_field(boundary_value, "Boundary");
-    require_shape(source, grid, "Source");
-    require_shape(boundary, grid, "Boundary");
-    if (gradients.size() != 4)
-        throw std::invalid_argument("Four normal gradients are required");
+    InputFields fields(grid, source_value, boundary_value, gradients);
     thermoai::HeatProblem problem(grid, k);
-    std::copy_n(source.data(), grid.size(), problem.source.begin());
-    std::copy_n(boundary.data(), grid.size(), problem.boundary.begin());
+    fields.snapshot(problem);
     problem.boundary_types = types;
-    std::copy_n(gradients.begin(), 4, problem.normal_gradients.begin());
     return problem;
 }
 std::vector<double> initial_field(const py::object &value, const thermoai::Grid2D &grid) {
@@ -97,34 +124,45 @@ py::dict output(const thermoai::SolverResult &result, const thermoai::Grid2D &gr
     return values;
 }
 class NativeSession {
-    thermoai::Grid2D grid_;
-    double k_;
-    std::array<thermoai::BoundaryType, 4> types_;
+    thermoai::HeatProblem problem_;
     std::unique_ptr<thermoai::SolverSession> session_;
+    std::mutex mutex_;
+    std::unique_lock<std::mutex> lock_session() {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock())
+            throw std::runtime_error("SolverSession is already solving");
+        return lock;
+    }
 
   public:
     NativeSession(std::size_t nx, std::size_t ny, double lx, double ly, double k,
                   const std::vector<std::string> &types)
-        : grid_(nx, ny, lx, ly), k_(k), types_(parse_types(types)) {
-        thermoai::HeatProblem prototype(grid_, k_);
-        prototype.boundary_types = types_;
-        session_ = std::make_unique<thermoai::SolverSession>(prototype);
+        : problem_(thermoai::Grid2D(nx, ny, lx, ly), k) {
+        problem_.boundary_types = parse_types(types);
+        session_ = std::make_unique<thermoai::SolverSession>(problem_);
     }
     py::dict solve(const py::object &source, const py::object &boundary, const std::string &method,
                    double atol, double rtol, std::size_t maximum, std::size_t period,
                    const std::vector<double> &gradients, const py::object &initial,
                    bool warm_start) {
-        auto problem = make_problem(grid_, k_, source, boundary, types_, gradients);
-        auto start = initial_field(initial, grid_);
+        auto start = initial_field(initial, problem_.grid);
         auto config = configuration(method, atol, rtol, maximum, period);
+        InputFields fields(problem_.grid, source, boundary, gradients);
         thermoai::SolverResult result;
         {
+            // Protect the reusable snapshot even for direct native callers.
+            // No Python-owned buffer is accessed while the GIL is released.
+            auto lock = lock_session();
+            fields.snapshot(problem_);
             py::gil_scoped_release release;
-            result = session_->solve(problem, config, start, warm_start);
+            result = session_->solve(problem_, config, start, warm_start);
         }
-        return output(result, grid_, "cpp_" + method);
+        return output(result, problem_.grid, "cpp_" + method);
     }
-    void reset() { session_->reset(); }
+    void reset() {
+        auto lock = lock_session();
+        session_->reset();
+    }
 };
 } // namespace
 
@@ -180,6 +218,8 @@ PYBIND11_MODULE(_thermoai, module) {
             if (method != "jacobi")
                 throw std::invalid_argument("Native CUDA currently supports Jacobi only");
             thermoai::Grid2D grid(nx, ny, lx, ly);
+            if (grid.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+                throw std::invalid_argument("CUDA grid exceeds the 32-bit index range");
             auto problem = make_problem(grid, k, source, boundary, parse_types(types), gradients);
             auto start = initial_field(initial, grid);
             auto config = configuration(method, atol, rtol, maximum, period);

@@ -68,6 +68,12 @@ class InputSpec:
                     raise ValueError(f"Invalid {name}")
                 if name == "conductivity_range" and value[0] <= 0:
                     raise ValueError("Conductivity bounds must be positive")
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    endpoints = np.asarray(value, dtype=np.float32)
+                if not np.isfinite(endpoints).all() or any(
+                    original != 0 and rounded == 0 for original, rounded in zip(value, endpoints)
+                ):
+                    raise ValueError(f"{name} endpoints overflow or underflow float32")
                 object.__setattr__(self, name, value)
 
     def to_dict(self) -> dict:
@@ -134,9 +140,12 @@ class InputSpec:
                 ("boundary_range", x[:, 2][:, mask.astype(bool)]),
             ):
                 bounds = getattr(self, name)
-                if bounds is not None and (
-                    np.min(values) < bounds[0] - 1e-5 or np.max(values) > bounds[1] + 1e-5
-                ):
+                if bounds is None:
+                    continue
+                # Inputs and endpoints share the model's precision. Rounding each
+                # endpoint allows its own conversion error even at very small scales.
+                lower, upper = np.asarray(bounds, dtype=np.float32)
+                if np.min(values) < lower or np.max(values) > upper:
                     raise ValueError(
                         f"Input exceeds model {name}={bounds}; enable allow_extrapolation explicitly to override numeric ranges"
                     )

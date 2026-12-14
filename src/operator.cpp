@@ -11,6 +11,16 @@ void SolverConfig::validate() const {
     if (max_iterations == 0 || check_every == 0)
         throw std::invalid_argument("Iteration and check counts must be positive");
 }
+void LinearOperator::residual(const std::vector<double> &rhs, const std::vector<double> &x,
+                              std::vector<double> &out) const {
+    if (rhs.size() != size() || x.size() != size() || &rhs == &out || &x == &out)
+        throw std::invalid_argument("Residual requires matching sizes and a separate output");
+    apply(x, out);
+    if (out.size() != size())
+        throw std::invalid_argument("Operator product has the wrong size");
+    for (std::size_t n = 0; n < size(); ++n)
+        out[n] = rhs[n] - out[n];
+}
 void LinearOperator::diagonal(std::vector<double> &) const {
     throw std::invalid_argument("This operator does not expose a diagonal for Jacobi");
 }
@@ -45,18 +55,17 @@ std::pair<double, double> linear_residual_norms(const LinearOperator &op,
     detail::validate_vector(x, op.size(), "Solution");
     if (op.size() == 0)
         throw std::invalid_argument("Linear operator must not be empty");
-    workspace.product.resize(op.size());
-    op.apply(x, workspace.product);
-    detail::validate_vector(workspace.product, op.size(), "Operator product");
-    if (residual)
-        residual->resize(op.size());
+    auto &values = residual ? *residual : workspace.product;
+    if (&values == &x || &values == &rhs)
+        throw std::invalid_argument("Residual output must not alias its inputs");
+    values.resize(op.size());
+    op.residual(rhs, x, values);
+    if (values.size() != op.size())
+        throw std::invalid_argument("Residual has the wrong size");
     detail::ScaledSquares squares;
-    for (std::size_t n = 0; n < op.size(); ++n) {
-        const double value = rhs[n] - workspace.product[n];
+    for (const double value : values) {
         if (!std::isfinite(value))
             throw std::runtime_error("Nonfinite true residual");
-        if (residual)
-            (*residual)[n] = value;
         squares.add(value);
     }
     const double rms = squares.rms(op.size());

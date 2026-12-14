@@ -29,8 +29,8 @@ class HeatProblem:
     boundary_types: tuple[str, str, str, str] = ("dirichlet",) * 4
     normal_gradients: tuple[float, float, float, float] = (0.0,) * 4
 
-    def arrays(self) -> tuple[np.ndarray, np.ndarray]:
-        """Validate physical inputs and return contiguous double-precision fields."""
+    def _layout(self):
+        """Snapshot the fixed geometry without allocating grid-sized fields."""
         if (
             isinstance(self.nx, bool)
             or isinstance(self.ny, bool)
@@ -40,17 +40,12 @@ class HeatProblem:
             raise ValueError("nx and ny must be integers")
         if self.nx < 3 or self.ny < 3:
             raise ValueError("nx and ny include boundaries and must be >= 3")
-        parameters = [real_scalar(getattr(self, name), name=name) for name in ("lx", "ly", "k")]
-        if min(parameters) <= 0:
+        nx, ny = int(self.nx), int(self.ny)
+        if nx * ny > int(np.iinfo(np.intp).max) // np.dtype(np.float64).itemsize:
+            raise ValueError("Grid exceeds the addressable size of a float64 array")
+        lx, ly, k = (real_scalar(getattr(self, name), name=name) for name in ("lx", "ly", "k"))
+        if min(lx, ly, k) <= 0:
             raise ValueError("lx, ly and k must be finite and positive")
-        arrays = []
-        for name in ("source", "boundary"):
-            values = real_array(getattr(self, name), name=name)
-            if values.ndim == 0:
-                values = np.full((self.ny, self.nx), values.item())
-            if values.shape != (self.ny, self.nx):
-                raise ValueError(f"{name} must be finite and shaped (ny,nx)")
-            arrays.append(np.ascontiguousarray(values))
         if len(self.boundary_types) != 4 or any(
             t not in ("dirichlet", "neumann") for t in self.boundary_types
         ):
@@ -59,7 +54,44 @@ class HeatProblem:
             )
         if real_array(self.normal_gradients, name="normal_gradients").shape != (4,):
             raise ValueError("normal_gradients: four finite outward dT/dn values")
-        return arrays[0], arrays[1]
+        return nx, ny, lx, ly, k, tuple(self.boundary_types)
+
+    def _field_input(self, name):
+        raw = np.asarray(getattr(self, name))
+        if raw.ndim and raw.shape != (self.ny, self.nx):
+            raise ValueError(f"{name} must be scalar or shaped (ny,nx)")
+        if raw.dtype.kind not in "fiu":
+            raise ValueError(f"{name} must contain real numeric values")
+        return raw
+
+    def _validate_fields(self):
+        # Session construction only needs to validate the prototype. Checking
+        # extrema catches NaN, infinity and overflow without a float64 grid copy.
+        for name in ("source", "boundary"):
+            raw = self._field_input(name)
+            if raw.ndim:
+                real_scalar(raw.min(), name=name)
+                real_scalar(raw.max(), name=name)
+            else:
+                real_scalar(raw, name=name)
+
+    def _fields(self) -> tuple[np.ndarray, np.ndarray]:
+        source = real_array(self._field_input("source"), name="source")
+        boundary = real_array(self._field_input("boundary"), name="boundary")
+        return source, boundary
+
+    def arrays(self, *, expand_scalars: bool = True) -> tuple[np.ndarray, np.ndarray]:
+        """Return contiguous float64 fields, optionally retaining zero-dimensional scalars."""
+        nx, ny, *_ = self._layout()
+        expand_scalars = boolean(expand_scalars, name="expand_scalars")
+        source, boundary = self._fields()
+        if not expand_scalars:
+            return source, boundary
+
+        def expand(value):
+            return np.full((ny, nx), value.item()) if value.ndim == 0 else value
+
+        return expand(source), expand(boundary)
 
 
 @dataclass
@@ -88,10 +120,9 @@ class SolverConvergenceError(RuntimeError):
 def _initial(problem, temperature):
     if temperature is None:
         return None
-    values = real_array(temperature, name="initial_temperature")
-    if values.shape != (problem.ny, problem.nx):
+    if np.shape(temperature) != (problem.ny, problem.nx):
         raise ValueError("initial_temperature must be finite and shaped (ny,nx)")
-    return values
+    return real_array(temperature, name="initial_temperature")
 
 
 def _result(raw, method, backend, kernel, started, allow_nonconvergence):
@@ -121,9 +152,22 @@ def _result(raw, method, backend, kernel, started, allow_nonconvergence):
     return result
 
 
-def _check_boundaries(problem, backend):
-    if backend != "cpu" and any(kind != "dirichlet" for kind in problem.boundary_types):
+def _check_layout(layout, backend, block):
+    nx, ny, lx, ly, k, types = layout
+    if backend == "cpu":
+        if "dirichlet" not in types:
+            raise ValueError("Pure Neumann problems are singular. Set a Dirichlet boundary.")
+        for length, count in ((lx, nx), (ly, ny)):
+            spacing = length / (count - 1)
+            coefficient = k / spacing / spacing if spacing else 0.0
+            if not np.isfinite(coefficient) or coefficient <= 0:
+                raise ValueError("Grid spacing or conductivity is not representable")
+        return block
+    if any(kind != "dirichlet" for kind in types):
         raise UnsupportedConfigurationError("CUDA supports Dirichlet boundaries only")
+    from .gpu import validate_cuda_layout
+
+    return validate_cuda_layout((ny, nx), k=k, lx=lx, ly=ly, block=block)[1]
 
 
 def solve(
@@ -152,18 +196,21 @@ def solve(
         atol, rtol, max_iterations, check_every
     )
     method, backend, kernel = select_backend(solver, method=method, backend=backend, kernel=kernel)
-    source, boundary = problem.arrays()
+    layout = problem._layout()
+    block = _check_layout(layout, backend, block)
+    nx, ny, lx, ly, k, types = layout
     initial_temperature = _initial(problem, initial_temperature)
-    _check_boundaries(problem, backend)
+    source, boundary = problem._fields()
     if backend == "cuda_nvrtc":
         from .gpu import solve_cuda
 
         raw = solve_cuda(
             source,
             boundary,
-            k=problem.k,
-            lx=problem.lx,
-            ly=problem.ly,
+            shape=(ny, nx),
+            k=k,
+            lx=lx,
+            ly=ly,
             atol=atol,
             rtol=rtol,
             max_iterations=max_iterations,
@@ -175,11 +222,11 @@ def solve(
     else:
         native = load_native()
         arguments = (
-            problem.nx,
-            problem.ny,
-            problem.lx,
-            problem.ly,
-            problem.k,
+            nx,
+            ny,
+            lx,
+            ly,
+            k,
             source,
             boundary,
             method,
@@ -187,7 +234,7 @@ def solve(
             rtol,
             max_iterations,
             check_every,
-            problem.boundary_types,
+            types,
             problem.normal_gradients,
         )
         if backend == "cpu":
@@ -197,10 +244,6 @@ def solve(
                 raise BackendUnavailableError(
                     "The installed extension was built without native CUDA"
                 )
-            if len(block) != 2 or any(
-                isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 1 for v in block
-            ):
-                raise ValueError("block must contain two positive integers")
             raw = native.solve_cuda(
                 *arguments,
                 block_x=int(block[0]),
@@ -231,30 +274,28 @@ class SolverSession:
         self._method, self._backend, self._kernel = select_backend(
             method=method, backend=backend, kernel=kernel
         )
-        problem.arrays()
-        _check_boundaries(problem, self.backend)
         if self.backend == "cuda_native":
             raise UnsupportedConfigurationError(
                 "Reusable sessions support cpu and cuda_nvrtc backends"
             )
         self.problem = problem
-        self._block = tuple(block)
         self._warm_start = boolean(warm_start, name="warm_start")
-        self._signature = self._problem_signature(problem)
+        self._signature = problem._layout()
+        self._block = tuple(_check_layout(self._signature, self.backend, block))
+        nx, ny, lx, ly, k, types = self._signature
+        problem._validate_fields()
         self._lock = threading.Lock()
         self._closed = False
         if self.backend == "cpu":
-            self._workspace = load_native().SolverSession(
-                problem.nx, problem.ny, problem.lx, problem.ly, problem.k, problem.boundary_types
-            )
+            self._workspace = load_native().SolverSession(nx, ny, lx, ly, k, types)
         else:
             from .gpu import CudaWorkspace
 
             self._workspace = CudaWorkspace(
-                (problem.ny, problem.nx),
-                k=problem.k,
-                lx=problem.lx,
-                ly=problem.ly,
+                (ny, nx),
+                k=k,
+                lx=lx,
+                ly=ly,
                 block=self.block,
                 shared=self.kernel == "shared",
             )
@@ -279,17 +320,6 @@ class SolverSession:
     def warm_start(self) -> bool:
         return self._warm_start
 
-    @staticmethod
-    def _problem_signature(problem):
-        return (
-            int(problem.nx),
-            int(problem.ny),
-            real_scalar(problem.lx, name="lx"),
-            real_scalar(problem.ly, name="ly"),
-            real_scalar(problem.k, name="k"),
-            tuple(problem.boundary_types),
-        )
-
     def solve(
         self,
         problem=None,
@@ -313,13 +343,13 @@ class SolverSession:
                 atol, rtol, max_iterations, check_every
             )
             problem = self.problem if problem is None else problem
-            source, boundary = problem.arrays()
-            if self._problem_signature(problem) != self._signature:
+            if problem._layout() != self._signature:
                 raise ValueError(
                     "Session geometry, conductivity or boundary types changed; create a new session"
                 )
             initial_temperature = _initial(problem, initial_temperature)
             warm = self.warm_start if warm_start is None else boolean(warm_start, name="warm_start")
+            source, boundary = problem._fields()
             if self.backend == "cpu":
                 raw = self._workspace.solve(
                     source,

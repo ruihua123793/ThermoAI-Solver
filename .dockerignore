@@ -5,7 +5,7 @@ build-*
 __pycache__
 *.egg-info
 dist
-data
+/data
 models
 *.npz
 *.csv

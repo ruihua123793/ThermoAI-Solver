@@ -1,30 +1,60 @@
 // Shared source for native nvcc compilation and CuPy RawKernel/NVRTC.
 // No fast-math: double precision, row-major index = j*nx+i.
+// Recover the low part of a rounded sum using Neumaier's correction.
+__device__ inline double sum_error(double a, double b, double rounded) {
+    return fabs(a) >= fabs(b) ? (a - rounded) + b : (b - rounded) + a;
+}
+
+struct StencilSum {
+    double value, correction;
+
+    __device__ void add(double term) {
+        // Explicit rounding prevents contraction with the preceding product.
+        const double next = __dadd_rn(value, term);
+        correction += sum_error(value, term, next);
+        value = next;
+    }
+
+    __device__ void add_face(double coefficient, double neighbor, double center) {
+        if (center == 0.0) {
+            add(coefficient * neighbor);
+            return;
+        }
+        const double difference = neighbor - center;
+        if (!isfinite(difference)) {
+            // Opposite extreme temperatures can still have a finite weighted flux.
+            add(coefficient * neighbor);
+            add(-coefficient * center);
+            return;
+        }
+        add(coefficient * difference);
+        // Opposite large neighbors can each hide the small center value.
+        // Keep the subtraction error separately until after cancellation.
+        correction += coefficient * sum_error(neighbor, -center, difference);
+    }
+};
+
+// A zero center gives the Jacobi numerator. The current center gives the
+// physical residual, with exactly the same face weights and summation order.
+__device__ inline double stencil(const double *t, int stride, double source, double cx, double cy,
+                                 double center = 0.0) {
+    StencilSum sum{source, 0.0};
+    sum.add_face(cx, t[-1], center);
+    sum.add_face(cx, t[1], center);
+    sum.add_face(cy, t[-stride], center);
+    sum.add_face(cy, t[stride], center);
+    return sum.value + sum.correction;
+}
+
 extern "C" __global__ void jacobi_naive(const double *old_t, double *new_t, const double *q,
-                                        const int nx, const int ny, const double ax,
-                                        const double ay, const double inv_k,
-                                        const double inv_diag) {
+                                        const int nx, const int ny, const double cx,
+                                        const double cy, const double diagonal) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int j = blockIdx.y * blockDim.y + threadIdx.y;
     if (i > 0 && i < nx - 1 && j > 0 && j < ny - 1) {
         const int p = j * nx + i;
-        new_t[p] = (ax * (old_t[p - 1] + old_t[p + 1]) + ay * (old_t[p - nx] + old_t[p + nx]) +
-                    q[p] * inv_k) *
-                   inv_diag;
+        new_t[p] = stencil(old_t + p, nx, q[p], cx, cy) / diagonal;
     }
-}
-
-extern "C" __global__ void residual_field(const double *t, const double *q, double *residual,
-                                          const int nx, const int ny, const double ax,
-                                          const double ay, const double k) {
-    const long long p = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (p >= static_cast<long long>(nx) * ny)
-        return;
-    const int i = p % nx, j = p / nx;
-    residual[p] = (i > 0 && i < nx - 1 && j > 0 && j < ny - 1)
-                      ? q[p] + k * (ax * (t[p - 1] - 2.0 * t[p] + t[p + 1]) +
-                                    ay * (t[p - nx] - 2.0 * t[p] + t[p + nx]))
-                      : 0.0;
 }
 
 // Fixed 256-thread reduction. Each block returns its maximum and a scaled sum
@@ -32,7 +62,7 @@ extern "C" __global__ void residual_field(const double *t, const double *q, doub
 // combines blocks after scaling them to the overall maximum.
 extern "C" __global__ void residual_reduce(const double *t, const double *q, double *partial_sum,
                                            double *partial_max, const int nx, const int ny,
-                                           const double ax, const double ay, const double k) {
+                                           const double cx, const double cy) {
     __shared__ double sums[256];
     __shared__ double maxima[256];
     double sum = 0.0, maximum = 0.0;
@@ -44,8 +74,7 @@ extern "C" __global__ void residual_reduce(const double *t, const double *q, dou
          p += step) {
         const int i = p % nx, j = p / nx;
         if (i > 0 && i < nx - 1 && j > 0 && j < ny - 1) {
-            const double r = q[p] + k * (ax * (t[p - 1] - 2.0 * t[p] + t[p + 1]) +
-                                         ay * (t[p - nx] - 2.0 * t[p] + t[p + nx]));
+            const double r = stencil(t + p, nx, q[p], cx, cy, t[p]);
             const double absolute = r < 0 ? -r : r;
             if (absolute > maximum) {
                 const double relative = maximum / absolute;

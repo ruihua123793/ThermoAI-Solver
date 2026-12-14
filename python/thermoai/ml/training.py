@@ -12,8 +12,8 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from ..contracts import InputSpec, ModelSpec
-from ..dataset import _close_maps, dataset_fingerprint, load_dataset_snapshot
-from ..dataset import load_dataset as load_dataset
+from ..data import dataset_fingerprint, open_dataset
+from ..data import load_dataset as load_dataset
 from .checkpoint import save_checkpoint
 from .models import FNO2d
 from .runtime import ChannelNormalizer, PhysicalPredictor, resolve_device
@@ -181,8 +181,7 @@ def train_ensemble(
     torch.set_num_threads(threads)
     selected_device = resolve_device(device)
     data_path = Path(data_path).resolve()
-    arrays, metadata, fingerprint = load_dataset_snapshot(data_path)
-    try:
+    with open_dataset(data_path) as (arrays, metadata, fingerprint):
         spec = InputSpec.from_dict(metadata["input_spec"])
         normalizer = ChannelNormalizer.fit(
             arrays["x_train"], arrays["y_train"], batch_size=batch_size
@@ -210,8 +209,4 @@ def train_ensemble(
             # train_member call runs. The ensemble keeps metadata, not predictors.
             del predictor
             trained.append(info)
-    except BaseException:
-        _close_maps(arrays, flush=False, suppress_errors=True)
-        raise
-    _close_maps(arrays, flush=False)
     return trained
