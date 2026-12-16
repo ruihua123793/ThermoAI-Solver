@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 412" width="1080" height="412"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Analytical temperature distribution on a uniformly heated square plate</title>
+  <desc id="desc">Temperature increases from zero at each corner to two at the center.
+    The dashed line at y equals one half marks the horizontal section shown on the right.
+    This parabola rises from one to two and falls back to one.</desc>
+  <defs>
+    <!-- T = 2 - 4 r^2. The square has side 264 and corner radius 264 / sqrt(2). -->
+    <radialGradient id="field" gradientUnits="userSpaceOnUse" cx="196" cy="216" r="186.676">
+      <stop stop-color="#fff3ad"/>
+      <stop offset=".353553" stop-color="#ffbf58"/>
+      <stop offset=".5" stop-color="#fa7546"/>
+      <stop offset=".612372" stop-color="#de4055"/>
+      <stop offset=".707107" stop-color="#ac327a"/>
+      <stop offset=".790569" stop-color="#793c97"/>
+      <stop offset=".866025" stop-color="#5152ad"/>
+      <stop offset=".935414" stop-color="#336ba8"/>
+      <stop offset="1" stop-color="#268caf"/>
+    </radialGradient>
+    <linearGradient id="scale" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#fff3ad"/>
+      <stop offset=".125" stop-color="#ffbf58"/>
+      <stop offset=".25" stop-color="#fa7546"/>
+      <stop offset=".375" stop-color="#de4055"/>
+      <stop offset=".5" stop-color="#ac327a"/>
+      <stop offset=".625" stop-color="#793c97"/>
+      <stop offset=".75" stop-color="#5152ad"/>
+      <stop offset=".875" stop-color="#336ba8"/>
+      <stop offset="1" stop-color="#268caf"/>
+    </linearGradient>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffb652" stop-opacity=".19"/>
+      <stop offset="1" stop-color="#ff8055" stop-opacity=".015"/>
+    </linearGradient>
+    <clipPath id="plate"><rect x="64" y="84" width="264" height="264"/></clipPath>
+  </defs>
+  <rect width="1080" height="412" rx="16" fill="#101b2a"/>
+  <path d="M450 34V378" stroke="#324255"/>
+  <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" fill="#f4f7fb" font-size="22">
+    <g font-weight="600">
+      <text x="64" y="48">Temperature field</text>
+      <text x="504" y="48">Centerline profile</text>
+    </g>
+    <path d="M880 41H920" stroke="#dce6f3" stroke-width="2" stroke-dasharray="6 5"/>
+    <text x="930" y="48" font-size="19" fill="#dce6f3">y = 0.5</text>
+
+    <rect x="64" y="84" width="264" height="264" fill="url(#field)"/>
+    <g clip-path="url(#plate)" fill="none" stroke="#fff" stroke-opacity=".33">
+      <circle cx="196" cy="216" r="66"/>
+      <circle cx="196" cy="216" r="93.338"/>
+      <circle cx="196" cy="216" r="114.315"/>
+      <circle cx="196" cy="216" r="132"/>
+      <circle cx="196" cy="216" r="147.58"/>
+      <circle cx="196" cy="216" r="161.666"/>
+      <circle cx="196" cy="216" r="174.62"/>
+    </g>
+    <rect x="64" y="84" width="264" height="264" fill="none" stroke="#cbd6e5" stroke-opacity=".6"/>
+    <path d="M64 216H328" stroke="#162034" stroke-width="3" stroke-dasharray="6 5" opacity=".7"/>
+    <path d="M64 216H328" stroke="#fff" stroke-width="1.5" stroke-dasharray="6 5"/>
+    <circle cx="196" cy="216" r="6" fill="#101b2a" stroke="#fff" stroke-width="2"/>
+    <rect x="355" y="84" width="14" height="264" rx="3" fill="url(#scale)"/>
+
+    <g fill="#c1cfdf" font-size="17" text-anchor="middle">
+      <text x="64" y="375">0</text><text x="196" y="375">0.5</text><text x="328" y="375">1</text>
+      <text x="196" y="398" font-style="italic">x</text>
+      <text x="24" y="221" font-style="italic">y</text>
+      <text x="44" y="90">1</text><text x="44" y="354">0</text>
+    </g>
+    <g fill="#c1cfdf" font-size="17">
+      <text x="382" y="90">2.0</text><text x="382" y="156">1.5</text>
+      <text x="382" y="222">1.0</text><text x="382" y="288">0.5</text>
+      <text x="382" y="354">0.0</text>
+    </g>
+
+    <path d="M536 110H1016 M536 164H1016 M536 218H1016 M536 272H1016 M536 326H1016
+             M536 110V326 M656 110V326 M896 110V326 M1016 110V326"
+          fill="none" stroke="#334358"/>
+    <path d="M776 110V326" stroke="#e6b65f" stroke-dasharray="5 5" stroke-opacity=".6"/>
+    <!-- T(x, 1/2) = 1 + 4x(1-x). This quadratic Bezier traces the exact profile. -->
+    <path d="M536 326Q776 -106 1016 326Z" fill="url(#fill)"/>
+    <path d="M536 326Q776 -106 1016 326" fill="none" stroke="#ffbd62" stroke-width="4"/>
+    <g fill="#101b2a" stroke="#ffcf82" stroke-width="3">
+      <circle cx="536" cy="326" r="5"/><circle cx="1016" cy="326" r="5"/>
+      <circle cx="776" cy="110" r="6"/>
+    </g>
+    <text x="776" y="89" fill="#ffda95" font-size="18" text-anchor="middle">Peak T = 2</text>
+    <g fill="#c1cfdf" font-size="17" text-anchor="end">
+      <text x="520" y="116">2.00</text><text x="520" y="170">1.75</text>
+      <text x="520" y="224">1.50</text><text x="520" y="278">1.25</text>
+      <text x="520" y="332">1.00</text>
+    </g>
+    <g fill="#c1cfdf" font-size="17" text-anchor="middle">
+      <text x="536" y="355">0</text><text x="656" y="355">0.25</text>
+      <text x="776" y="355">0.5</text><text x="896" y="355">0.75</text>
+      <text x="1016" y="355">1</text>
+      <text x="776" y="388">Position along the plate, x</text>
+      <text x="535" y="89" font-style="italic">T</text>
+      <text x="362" y="71" font-style="italic">T</text>
+    </g>
+  </g>
+</svg>
